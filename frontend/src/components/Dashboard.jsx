@@ -1,4 +1,4 @@
-import React, { useMemo, useEffect, useState } from "react";
+import React, { useMemo, useEffect, useState, useRef } from "react";
 import MetricCard from "./MetricCard";
 import CategorySummaryStrip from "./CategorySummaryStrip";
 import ThermalOverview from "./ThermalOverview";
@@ -21,10 +21,45 @@ import {
 const API_BASE = import.meta.env.VITE_API_BASE || "";
 
 function DateRangeSelector({ dateRange, setDateRange }) {
+  const [localStart, setLocalStart] = useState(dateRange?.startDate || "");
+  const [localEnd, setLocalEnd] = useState(dateRange?.endDate || "");
+  const startInputRef = useRef(null);
+  const endInputRef = useRef(null);
+
+  useEffect(() => {
+    if (dateRange?.preset !== "CUSTOM") {
+      setLocalStart(dateRange?.startDate || "");
+      setLocalEnd(dateRange?.endDate || "");
+    }
+  }, [dateRange?.preset, dateRange?.startDate, dateRange?.endDate]);
+
   const handlePreset = (preset) => {
     const newRange = calculateDateRange(preset);
+    setLocalStart(newRange.startDate);
+    setLocalEnd(newRange.endDate);
     setDateRange(newRange);
   };
+
+  const handleStartChange = (newStart) => {
+    setLocalStart(newStart);
+    const effectiveEnd = endInputRef.current?.value || localEnd;
+    if (newStart && effectiveEnd && newStart <= effectiveEnd) {
+      setDateRange({ ...dateRange, preset: "CUSTOM", startDate: newStart, endDate: effectiveEnd });
+    }
+  };
+
+  const handleEndChange = (newEnd) => {
+    setLocalEnd(newEnd);
+    const effectiveStart = startInputRef.current?.value || localStart;
+    if (effectiveStart && newEnd && effectiveStart <= newEnd) {
+      setDateRange({ ...dateRange, preset: "CUSTOM", startDate: effectiveStart, endDate: newEnd });
+    }
+  };
+
+  const effectiveStart = localStart || dateRange?.startDate || "";
+  const effectiveEnd = localEnd || dateRange?.endDate || "";
+  const isInvalidRange = Boolean(effectiveStart && effectiveEnd && effectiveStart > effectiveEnd);
+  const validationError = isInvalidRange ? "Start date must be earlier than or equal to end date." : null;
 
   const presets = [
     { label: "TODAY", key: "TODAY" },
@@ -43,7 +78,7 @@ function DateRangeSelector({ dateRange, setDateRange }) {
         </div>
         <div className="filter-presets-group" role="group" aria-label="Date Range Presets">
           {presets.map(({ label, key }) => {
-            const isActive = dateRange.preset === key;
+            const isActive = dateRange?.preset === key;
             return (
               <button
                 key={key}
@@ -64,11 +99,11 @@ function DateRangeSelector({ dateRange, setDateRange }) {
           <label className="filter-date-label">
             <span className="filter-date-tag">FROM</span>
             <input 
+              ref={startInputRef}
               type="date" 
               className="filter-date-field"
-              value={dateRange.startDate}
-              max={dateRange.endDate}
-              onChange={(e) => setDateRange({ ...dateRange, preset: 'CUSTOM', startDate: e.target.value })}
+              value={localStart}
+              onChange={(e) => handleStartChange(e.target.value)}
               aria-label="Start date"
             />
           </label>
@@ -76,19 +111,42 @@ function DateRangeSelector({ dateRange, setDateRange }) {
           <label className="filter-date-label">
             <span className="filter-date-tag">TO</span>
             <input 
+              ref={endInputRef}
               type="date" 
               className="filter-date-field"
-              value={dateRange.endDate}
-              min={dateRange.startDate}
-              onChange={(e) => setDateRange({ ...dateRange, preset: 'CUSTOM', endDate: e.target.value })}
+              value={localEnd}
+              onChange={(e) => handleEndChange(e.target.value)}
               aria-label="End date"
             />
           </label>
         </div>
-        <div className="filter-active-badge">
-          <span className="badge-dot" />
-          <span className="badge-text">{dateRange.startDate} → {dateRange.endDate}</span>
-        </div>
+
+        {validationError ? (
+          <div
+            className="filter-validation-msg"
+            role="alert"
+            style={{
+              color: "#dc2626",
+              background: "#fef2f2",
+              border: "1px solid #fecaca",
+              padding: "4px 10px",
+              borderRadius: "6px",
+              fontSize: "11px",
+              fontWeight: "600",
+              display: "flex",
+              alignItems: "center",
+              gap: "5px"
+            }}
+          >
+            <span>⚠️</span>
+            <span>{validationError}</span>
+          </div>
+        ) : (
+          <div className="filter-active-badge">
+            <span className="badge-dot" />
+            <span className="badge-text">{dateRange?.startDate} → {dateRange?.endDate}</span>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -138,6 +196,7 @@ export default function Dashboard({
     let cancelled = false;
     async function fetchClusters() {
       if (!dateRange?.startDate || !dateRange?.endDate) return;
+      if (dateRange.startDate > dateRange.endDate) return;
       try {
         const url = `${API_BASE}/api/v1/hotspots/clusters?start_date=${dateRange.startDate}&end_date=${dateRange.endDate}`;
         const res = await fetch(url);

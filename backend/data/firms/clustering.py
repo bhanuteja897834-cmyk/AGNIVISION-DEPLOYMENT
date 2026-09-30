@@ -243,6 +243,7 @@ class FIRMSSpatioTemporalClusteringService:
 
             clusters.append({
                 "cluster_id": cluster_id,
+                "observation_ids": [item["id"] for item in comp_items if item.get("id") is not None],
                 "centroid_latitude": centroid_lat,
                 "centroid_longitude": centroid_lon,
                 "centroid": {"latitude": centroid_lat, "longitude": centroid_lon},

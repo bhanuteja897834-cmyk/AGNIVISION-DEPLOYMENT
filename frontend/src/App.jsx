@@ -207,20 +207,20 @@ function classifyRisk(h) {
   const brightness = Number(h?.bright_ti4 || 0);
   const frp = Number(h?.frp || 0);
   const conf = String(h?.confidence || '').toLowerCase();
-  
+
   let score = 0;
   if (brightness > 360) score += 40;
   else if (brightness > 340) score += 30;
   else if (brightness > 320) score += 20;
   else score += 10;
-  
+
   if (frp > 50) score += 30;
   else if (frp > 20) score += 20;
   else if (frp > 5) score += 10;
-  
+
   if (conf === 'h' || conf === 'high') score += 20;
   else if (conf === 'n' || conf === 'nominal') score += 10;
-  
+
   if (score >= 70) return 'Critical';
   if (score >= 50) return 'High';
   if (score >= 30) return 'Moderate';
@@ -254,7 +254,7 @@ function AppMain() {
 
   const [activeTab, setActiveTab] = useState("dashboard");
   const [dateRange, setDateRange] = useState(() => calculateDateRange("10D"));
-  
+
   const [fires, setFires] = useState([]);
   const [loading, setLoading] = useState(true);
   const [pageError, setPageError] = useState(null);
@@ -345,6 +345,7 @@ function AppMain() {
   const [verificationMessage, setVerificationMessage] = useState("");
 
   const [searchText, setSearchText] = useState("");
+  const [searchNoMatch, setSearchNoMatch] = useState(false);
   const [dataMode, setDataMode] = useState("india");
 
   const assetCache = useRef(new Map());
@@ -404,6 +405,12 @@ function AppMain() {
         return;
       }
 
+      // Guard: do not attempt fetch if startDate > endDate
+      if (dateRange?.startDate && dateRange?.endDate && dateRange.startDate > dateRange.endDate) {
+        setLoading(false);
+        return;
+      }
+
       try {
         setLoading(true);
         setPageError(null);
@@ -412,7 +419,11 @@ function AppMain() {
         const url = `${API_BASE}/api/v1/hotspots?start_date=${dateRange?.startDate}&end_date=${dateRange?.endDate}&limit=10000`;
         const response = await fetch(url, { signal: controller.signal });
         clearTimeout(timeout);
-        if (!response.ok) throw new Error(`Backend returned ${response.status}`);
+        if (!response.ok) {
+          const err = new Error(`Backend returned ${response.status}`);
+          err.status = response.status;
+          throw err;
+        }
         const data = await response.json();
         const hotspots = Array.isArray(data?.hotspots) ? data.hotspots : (Array.isArray(data?.observations) ? data.observations : []);
         if (cancelled) return;
@@ -432,13 +443,27 @@ function AppMain() {
           acquisition_datetime: h.acquisition_datetime || `${h.acq_date}T${(h.acq_time || '0000').slice(0, 2)}:${(h.acq_time || '0000').slice(2, 4)}:00Z`,
           daynight: h.daynight,
           satellite: h.satellite || 'NOAA-20',
-          event_id: null,
-          risk_level: classifyRisk(h),
-          geographic_validation: h.geographic_validation || {
+          event_id: h.event_id || null,
+          observation_id: h.observation_id || (h.id ? `OBS-H-${h.id}` : undefined),
+          persistence_days: h.persistence_days != null ? Number(h.persistence_days) : 1,
+          risk_level: h.risk_level || classifyRisk(h),
+          risk_score: h.risk_score != null ? Number(h.risk_score) : undefined,
+          state: h.state || h.geographic_validation?.state || null,
+          district: h.district || h.geographic_validation?.district || null,
+          city: h.city || h.geographic_validation?.city || null,
+          geographic_validation: h.geographic_validation ? {
+            ...h.geographic_validation,
+            domain: h.geographic_validation.domain || h.domain || 'LAND',
+            state: h.geographic_validation.state || h.state || null,
+            district: h.geographic_validation.district || h.district || null,
+            city: h.geographic_validation.city || h.city || null,
+            source: h.geographic_validation.source || "NOAA GLOBE 1km Land Mask / Natural Earth"
+          } : {
             domain: h.domain || 'LAND',
             state: h.state || null,
-            district: null,
-            city: null
+            district: h.district || null,
+            city: h.city || null,
+            source: "NOAA GLOBE 1km Land Mask / Natural Earth"
           }
         }));
 
@@ -448,8 +473,18 @@ function AppMain() {
       } catch (error) {
         if (cancelled) return;
         console.error('FIRMS error:', error);
-        setIsOnline(false);
-        setPageError(error?.name === 'AbortError' ? 'FIRMS request timed out.' : error.message || 'Could not load FIRMS data');
+
+        // HTTP 400 Bad Request indicates client parameter validation error, NOT server/network failure.
+        // The backend answered cleanly, so the system is ONLINE.
+        const isClientValidation = error?.status === 400 ||
+                                   (typeof error?.message === 'string' && error.message.includes('400'));
+        if (isClientValidation) {
+          setIsOnline(true);
+          // Do not set fatal pageError that unmounts the dashboard
+        } else {
+          setIsOnline(false);
+          setPageError(error?.name === 'AbortError' ? 'FIRMS request timed out.' : error.message || 'Could not load FIRMS data');
+        }
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -733,12 +768,26 @@ function AppMain() {
      SEARCH
   ------------------------------------------------------- */
 
+  useEffect(() => {
+    if (!searchText.trim()) {
+      setSearchNoMatch(false);
+    }
+  }, [searchText]);
+
+  useEffect(() => {
+    setSearchNoMatch(false);
+  }, [activeTab]);
+
   function runSearch(event) {
     event.preventDefault();
 
-    const match = searchText
-      .trim()
-      .match(/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/);
+    const raw = searchText.trim();
+    if (!raw) {
+      setSearchNoMatch(false);
+      return;
+    }
+
+    const match = raw.match(/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/);
 
     if (match) {
       const lat = Number(match[1]);
@@ -752,6 +801,7 @@ function AppMain() {
         lon >= -180 &&
         lon <= 180
       ) {
+        setSearchNoMatch(false);
         setActiveTab("map");
         setTimeout(() => {
           window.dispatchEvent(
@@ -760,35 +810,43 @@ function AppMain() {
             })
           );
         }, 150);
-      }
-    } else if (searchText.trim().length > 0) {
-      const trimmed = searchText.trim();
-      const evtMatch = trimmed.match(/^EVT-\d+$/i);
-      if (evtMatch) {
-        setTemporalEventId(evtMatch[0].toUpperCase());
-        setActiveTab("temporal");
+        return;
+      } else {
+        setSearchNoMatch(true);
         return;
       }
-
-      // Find matching observation
-      const query = trimmed.toLowerCase();
-      const matchFire = fires.find((f) => {
-        const state = String(f?.geographic_validation?.state || "").toLowerCase();
-        const city = String(f?.geographic_validation?.city || "").toLowerCase();
-        const date = String(f?.acq_date || "").toLowerCase();
-        const domain = String(f?.geographic_validation?.domain || "").toLowerCase();
-        return (
-          state.includes(query) ||
-          city.includes(query) ||
-          date.includes(query) ||
-          domain.includes(query)
-        );
-      });
-
-      if (matchFire) {
-        handleSelectFromDashboard(matchFire);
-      }
     }
+
+    const evtMatch = raw.match(/^EVT-\d+$/i);
+    if (evtMatch) {
+      setSearchNoMatch(false);
+      setTemporalEventId(evtMatch[0].toUpperCase());
+      setActiveTab("temporal");
+      return;
+    }
+
+    // Find matching observation
+    const query = raw.toLowerCase();
+    const matchFire = fires.find((f) => {
+      const state = String(f?.geographic_validation?.state || f?.state || "").toLowerCase();
+      const city = String(f?.geographic_validation?.city || f?.city || "").toLowerCase();
+      const date = String(f?.acq_date || "").toLowerCase();
+      const domain = String(f?.geographic_validation?.domain || f?.domain || "").toLowerCase();
+      return (
+        state.includes(query) ||
+        city.includes(query) ||
+        date.includes(query) ||
+        domain.includes(query)
+      );
+    });
+
+    if (matchFire) {
+      setSearchNoMatch(false);
+      handleSelectFromDashboard(matchFire);
+      return;
+    }
+
+    setSearchNoMatch(true);
   }
 
 
@@ -859,6 +917,8 @@ function AppMain() {
         searchText={searchText}
         setSearchText={setSearchText}
         onSearch={runSearch}
+        searchNoMatch={searchNoMatch}
+        onDismissSearchNoMatch={() => setSearchNoMatch(false)}
         isOnline={isOnline}
         dataMode={dataMode}
         setDataMode={(mode) => {

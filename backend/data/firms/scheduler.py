@@ -85,6 +85,7 @@ class FIRMSAutoSyncScheduler:
         self.last_sync_error: Optional[str] = None
         self.next_sync_at: Optional[str] = None
         self.sync_count: int = 0
+        self.post_sync_hook: Optional[Any] = None
 
     def _update_next_sync_time(self) -> None:
         """Computes the expected next synchronization time."""
@@ -159,6 +160,12 @@ class FIRMSAutoSyncScheduler:
                     self.last_sync_error = "; ".join(res["errors"])
                 else:
                     self.last_sync_error = None
+
+                if self.post_sync_hook and callable(self.post_sync_hook):
+                    try:
+                        self.post_sync_hook()
+                    except Exception as pe:
+                        logger.warning(f"[FIRMS_SYNC] Post-sync hook error: {pe}")
             else:
                 self.last_sync_status = "failed"
                 self.last_sync_error = res.get("error") or "Ingestion failed"

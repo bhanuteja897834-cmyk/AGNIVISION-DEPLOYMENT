@@ -202,16 +202,49 @@ class FIRMSDatabase:
             total_matching = cursor.execute(count_sql, params).fetchone()[0]
             rows = cursor.execute(query_sql, params).fetchall()
             records = []
+            geo_batch_cache = {}
             for row in rows:
                 d = dict(row)
-                d["geographic_validation"] = {
-                    "domain": d.get("domain") or "LAND",
-                    "state": d.get("state"),
-                    "district": None,
-                    "city": None,
-                    "status": "validated",
-                    "source": "Natural Earth Admin-1 / NOAA GLOBE"
-                }
+                lat = d.get("latitude")
+                lon = d.get("longitude")
+
+                cache_key = None
+                try:
+                    if lat is not None and lon is not None:
+                        cache_key = (round(float(lat), 4), round(float(lon), 4))
+                except (ValueError, TypeError):
+                    cache_key = None
+
+                geo_val = None
+                if cache_key and cache_key in geo_batch_cache:
+                    geo_val = dict(geo_batch_cache[cache_key])
+                else:
+                    try:
+                        from geo_validation import validate_geographic_domain
+                        geo_val = validate_geographic_domain(lat, lon, resolve_detailed=False)
+                    except Exception as err:
+                        logger.debug(f"[GEO] Domain validation fallback for ({lat}, {lon}): {err}")
+                        geo_val = {
+                            "domain": d.get("domain") or "LAND",
+                            "state": d.get("state"),
+                            "district": None,
+                            "city": None,
+                            "status": "validated",
+                            "source": "Natural Earth Admin-1 / NOAA GLOBE"
+                        }
+                    if cache_key:
+                        geo_batch_cache[cache_key] = geo_val
+
+                d["geographic_validation"] = geo_val
+                if geo_val.get("state") and not d.get("state"):
+                    d["state"] = geo_val.get("state")
+                if geo_val.get("district") and not d.get("district"):
+                    d["district"] = geo_val.get("district")
+                if geo_val.get("city") and not d.get("city"):
+                    d["city"] = geo_val.get("city")
+                if geo_val.get("domain") and not d.get("domain"):
+                    d["domain"] = geo_val.get("domain")
+
                 records.append(d)
             return total_matching, records
 

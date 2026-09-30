@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useRef } from "react";
 
 export default function Navbar({
   activeTab = "dashboard",
@@ -6,6 +6,8 @@ export default function Navbar({
   searchText = "",
   setSearchText,
   onSearch,
+  searchNoMatch = false,
+  onDismissSearchNoMatch,
   isOnline = true,
   dataMode = "india",
   setDataMode,
@@ -13,17 +15,33 @@ export default function Navbar({
   setTheme
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const searchBoxRef = useRef(null);
 
   useEffect(() => {
     const closeOnEscape = (event) => {
-      if (event.key === "Escape") setMenuOpen(false);
+      if (event.key === "Escape") {
+        setMenuOpen(false);
+        if (onDismissSearchNoMatch) onDismissSearchNoMatch();
+      }
     };
 
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
-  }, []);
+  }, [onDismissSearchNoMatch]);
+
+  useEffect(() => {
+    if (!searchNoMatch) return;
+    const handleClickOutside = (event) => {
+      if (searchBoxRef.current && !searchBoxRef.current.contains(event.target)) {
+        if (onDismissSearchNoMatch) onDismissSearchNoMatch();
+      }
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, [searchNoMatch, onDismissSearchNoMatch]);
 
   const navigateTo = (tab) => {
+    if (onDismissSearchNoMatch) onDismissSearchNoMatch();
     setActiveTab(tab);
     setMenuOpen(false);
   };
@@ -101,15 +119,52 @@ export default function Navbar({
         </button>
       </nav>
 
-      <form className="search-box" onSubmit={onSearch} role="search">
+      <form
+        ref={searchBoxRef}
+        className={`search-box ${searchNoMatch ? "has-no-match" : ""}`}
+        onSubmit={onSearch}
+        role="search"
+      >
         <span aria-hidden="true">⌕</span>
         <input
+          className="search-input"
           value={searchText}
-          onChange={(e) => setSearchText(e.target.value)}
+          onChange={(e) => {
+            setSearchText(e.target.value);
+            if (searchNoMatch && onDismissSearchNoMatch) {
+              onDismissSearchNoMatch();
+            }
+          }}
           placeholder="Search events, observations, facilities, coordinates..."
           aria-label="Search events, observations, facilities, coordinates"
           autoComplete="off"
         />
+        {searchNoMatch && (
+          <div
+            className="search-empty-state"
+            data-testid="search-empty-state"
+            role="status"
+            aria-live="polite"
+          >
+            <span className="search-empty-icon" aria-hidden="true">⚠</span>
+            <div className="search-empty-content">
+              <span className="search-empty-text">
+                No matching incidents, events, or records found.
+              </span>
+            </div>
+            <button
+              type="button"
+              className="search-empty-dismiss"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (onDismissSearchNoMatch) onDismissSearchNoMatch();
+              }}
+              aria-label="Dismiss search notification"
+            >
+              ×
+            </button>
+          </div>
+        )}
       </form>
 
       <div className="coverage-selector">

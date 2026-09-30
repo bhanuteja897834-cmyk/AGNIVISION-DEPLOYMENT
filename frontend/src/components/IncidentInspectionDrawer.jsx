@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useEffect } from "react";
 
 function num(value, fallback = 0) {
   const n = Number(value);
@@ -68,6 +68,7 @@ export default function IncidentInspectionDrawer({
 }) {
   const [selectedFacility, setSelectedFacility] = useState(null);
   const [showHistoryModal, setShowHistoryModal] = useState(false);
+  const [detailedGeo, setDetailedGeo] = useState(null);
 
   const lat = num(selectedFire?.latitude, null);
   const lon = num(selectedFire?.longitude, null);
@@ -153,16 +154,58 @@ export default function IncidentInspectionDrawer({
     );
   };
 
+  // On-demand detailed geocoding resolution if district or city is not yet populated
+  useEffect(() => {
+    setDetailedGeo(null);
+    if (!selectedFire) return;
+    const plat = num(selectedFire?.latitude, null);
+    const plon = num(selectedFire?.longitude, null);
+    if (plat === null || plon === null) return;
+
+    const existing = selectedFire?.geographic_validation;
+    if (
+      existing?.state &&
+      existing?.district &&
+      existing?.city &&
+      existing.district !== "Not applicable" &&
+      existing.city !== "Not applicable"
+    ) {
+      return;
+    }
+    if (existing?.domain === "OFFSHORE_MARINE" || existing?.domain === "COASTAL_NEAR_SHORE") {
+      return;
+    }
+
+    let isMounted = true;
+    const controller = new AbortController();
+    fetch(`/geo-validate?lat=${plat}&lon=${plon}&resolve_detailed=true`, { signal: controller.signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (isMounted && data && (data.state || data.district || data.city)) {
+          setDetailedGeo(data);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      isMounted = false;
+      controller.abort();
+    };
+  }, [selectedFire?.latitude, selectedFire?.longitude]);
+
   if (!selectedFire) return null;
 
   // Geographic validation fields formatting
-  const domain = selectedFire?.geographic_validation?.domain;
-  const state = selectedFire?.geographic_validation?.state;
-  const district = selectedFire?.geographic_validation?.district;
-  const city = selectedFire?.geographic_validation?.city;
+  const effectiveGeo = detailedGeo || selectedFire?.geographic_validation;
+  const domain = effectiveGeo?.domain || selectedFire?.domain || "LAND";
+  const state = effectiveGeo?.state || selectedFire?.state;
+  const district = effectiveGeo?.district || selectedFire?.district;
+  const city = effectiveGeo?.city || selectedFire?.city;
   const source =
-    selectedFire?.geographic_validation?.source ||
-    "NOAA GLOBE 1km Land Mask / Natural Earth";
+    effectiveGeo?.source ||
+    (district || city
+      ? "NOAA GLOBE / Natural Earth / OpenStreetMap"
+      : "NOAA GLOBE 1km Land Mask / Natural Earth");
 
   let displayDomain = "LAND";
   let displayState = state || "Not applicable";
@@ -181,11 +224,13 @@ export default function IncidentInspectionDrawer({
     displayState = "Not applicable";
     displayDistrict = "Not applicable";
     displayCity = "Not applicable";
+    displaySource = "NOAA GLOBE 1km Land Mask / Natural Earth";
   } else if (domain === "INLAND_WATER") {
     displayDomain = "INLAND WATER";
     displayState = state || "Not available";
     displayDistrict = district || "Not available";
     displayCity = city || "Not available";
+    displaySource = source || "Natural Earth 10m Lakes & Reservoirs";
   } else if (domain === "UNKNOWN_UNRESOLVED") {
     displayDomain = "UNKNOWN / UNRESOLVED";
     displayState = "Not available";
@@ -297,12 +342,24 @@ export default function IncidentInspectionDrawer({
               <span className="row-value">
                 {selectedFire?.persistence_days ?? 1} day
                 {selectedFire?.persistence_days === 1 ? "" : "s"}
+                {selectedFire?.event_type === "Single Observation Event" ? " (Single Observation Event)" : ""}
               </span>
             </div>
             <div className="table-row">
               <span className="row-label">Risk</span>
               <span className="row-value">
-                <strong>{selectedFire?.risk_score ?? 0}</strong> / 100
+                {selectedFire?.risk_score !== null &&
+                selectedFire?.risk_score !== undefined &&
+                selectedFire?.risk_score !== "" &&
+                !Number.isNaN(Number(selectedFire.risk_score)) ? (
+                  <>
+                    <strong>{selectedFire.risk_score}</strong> / 100
+                  </>
+                ) : (
+                  <span className="text-muted" style={{ fontStyle: "italic", color: "var(--text-muted, #94a3b8)" }}>
+                    Not calculated
+                  </span>
+                )}
               </span>
             </div>
             <div className="table-row">

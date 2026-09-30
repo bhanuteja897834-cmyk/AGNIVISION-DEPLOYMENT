@@ -18,7 +18,7 @@ import requests
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from typing import Optional
 from geo_validation import validate_geographic_domain
-from event_engine import cluster_observations_into_events, get_event_history_payload
+from event_engine import cluster_observations_into_events, get_event_history_payload, associate_fresh_firms_hotspots
 from historical_baseline import historical_baseline_manager, get_historical_baseline_manager, HistoricalBaselineManager
 from anomaly_analysis import analyze_event_anomaly
 from evidence_fusion import fuse_event_evidence
@@ -32,6 +32,10 @@ try:
     from data.firms import FIRMSDatabase, FIRMSIngestionService, FIRMSClient, DEFAULT_INDIA_BBOX, FIRMSAutoSyncScheduler, FIRMSSpatioTemporalClusteringService
 except ImportError:
     from backend.data.firms import FIRMSDatabase, FIRMSIngestionService, FIRMSClient, DEFAULT_INDIA_BBOX, FIRMSAutoSyncScheduler, FIRMSSpatioTemporalClusteringService
+
+# Load environment variables from backend/.env or current working directory
+ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+load_dotenv(dotenv_path=ENV_FILE)
 
 firms_db = FIRMSDatabase(auto_seed=True)
 firms_ingestion_service = FIRMSIngestionService(db=firms_db)
@@ -51,13 +55,63 @@ INDIA_EVENTS_CACHE = {
 }
 
 EVENTS_CACHE = DEMO_EVENTS_CACHE
-EVENTS_CACHE_LOCK = threading.Lock()
+EVENTS_CACHE_LOCK = threading.RLock()
+_FRESH_FIRMS_INITIALIZED = False
+
+
+def sync_fresh_firms_events() -> int:
+    """
+    BUG-005 Pipeline: Evaluates fresh unassociated NASA FIRMS satellite observations
+    from SQLite firms_db, associates them with existing persistent events or creates
+    new persistent EVT-XXXXXX events, persists them to disk and refreshes the in-memory lookup.
+    """
+    global HOTSPOT_EVENT_LOOKUP
+    with EVENTS_CACHE_LOCK:
+        india_events = INDIA_EVENTS_CACHE.get("events")
+        if not india_events:
+            return 0
+        try:
+            total_in_db, db_hotspots = firms_db.query_hotspots(
+                start_date="2020-01-01",
+                end_date="2035-01-01",
+                limit=50000
+            )
+            if not db_hotspots:
+                return 0
+
+            existing_fires = INDIA_EVENTS_CACHE.get("fires") or []
+            updated_events, updated_fires, new_cnt = associate_fresh_firms_hotspots(
+                hotspot_records=db_hotspots,
+                existing_events=india_events,
+                existing_fires=existing_fires
+            )
+            if new_cnt > 0 or len(updated_fires) > len(existing_fires):
+                INDIA_EVENTS_CACHE["events"] = updated_events
+                INDIA_EVENTS_CACHE["fires"] = updated_fires
+                india_firms_manager.save_india_events(updated_events, total_observations=len(updated_fires))
+                india_firms_manager.save_india_observations(updated_fires)
+                with HOTSPOT_EVENT_LOOKUP_LOCK:
+                    HOTSPOT_EVENT_LOOKUP = None
+                logger.info(
+                    f"[EVENT_ENGINE] Fresh FIRMS association pipeline complete: "
+                    f"{new_cnt} new persistent events created, {len(updated_events)} total persistent events, "
+                    f"{len(updated_fires)} total clustered observations."
+                )
+            return new_cnt
+        except Exception as e:
+            logger.warning(f"[EVENT_ENGINE] Error in sync_fresh_firms_events: {e}")
+            return 0
+
+
+# Connect automatic sync scheduler post-sync hook to the event association pipeline
+firms_sync_scheduler.post_sync_hook = sync_fresh_firms_events
 
 
 def _ensure_events_cache():
     """
     Ensures both demo events cache (Eastern India 918 observations / 147 events)
     and India-wide events cache (2301 observations / 989 events) are initialized.
+    Automatically executes the fresh FIRMS spatiotemporal association pipeline.
     """
     with EVENTS_CACHE_LOCK:
         # 1. Authoritative Eastern India Demo Cache
@@ -101,6 +155,105 @@ def _ensure_events_cache():
         EVENTS_CACHE["timestamp"] = DEMO_EVENTS_CACHE["timestamp"]
         EVENTS_CACHE["events"] = DEMO_EVENTS_CACHE["events"]
         EVENTS_CACHE["fires"] = DEMO_EVENTS_CACHE["fires"]
+
+        # 3. Fresh FIRMS Observations Spatiotemporal Association Pipeline
+        global _FRESH_FIRMS_INITIALIZED
+        if not _FRESH_FIRMS_INITIALIZED:
+            sync_fresh_firms_events()
+            _FRESH_FIRMS_INITIALIZED = True
+
+HOTSPOT_EVENT_LOOKUP = None
+HOTSPOT_EVENT_LOOKUP_LOCK = threading.RLock()
+
+
+def _get_hotspot_event_lookup():
+    """
+    Builds or returns a cached spatial-temporal lookup mapping
+    (acq_date, acq_time, lat_4dp, lon_4dp) and (acq_date, lat_4dp, lon_4dp) -> event association metadata.
+    """
+    global HOTSPOT_EVENT_LOOKUP
+    if HOTSPOT_EVENT_LOOKUP is not None:
+        return HOTSPOT_EVENT_LOOKUP
+    with HOTSPOT_EVENT_LOOKUP_LOCK:
+        if HOTSPOT_EVENT_LOOKUP is not None:
+            return HOTSPOT_EVENT_LOOKUP
+        _ensure_events_cache()
+        lookup = {}
+        # 1. Populate from India events cache (member observations)
+        for ev in INDIA_EVENTS_CACHE.get("events") or []:
+            eid = ev.get("event_id")
+            if not eid:
+                continue
+            for f in ev.get("observations", []):
+                d = f.get("acq_date")
+                t = str(f.get("acq_time") or "").strip().zfill(4)
+                try:
+                    lat = round(float(f.get("latitude")), 4)
+                    lon = round(float(f.get("longitude")), 4)
+                except (ValueError, TypeError):
+                    continue
+                entry = {
+                    "event_id": eid,
+                    "observation_id": f.get("observation_id"),
+                    "persistence_days": ev.get("persistence_days", 1),
+                    "risk_level": f.get("risk_level") or ev.get("risk_level"),
+                    "risk_score": f.get("risk_score") if f.get("risk_score") is not None else ev.get("risk_score"),
+                    "event_type": ev.get("event_type") or f.get("event_type") or ("Single Observation Event" if ev.get("observation_count") == 1 else "Multi-Observation Event")
+                }
+                lookup[(d, t, lat, lon)] = entry
+                if (d, lat, lon) not in lookup:
+                    lookup[(d, lat, lon)] = entry
+
+        # Supplement for standalone fires in INDIA_EVENTS_CACHE
+        india_fires = INDIA_EVENTS_CACHE.get("fires") or []
+        for f in india_fires:
+            eid = f.get("event_id")
+            if not eid:
+                continue
+            d = f.get("acq_date")
+            t = str(f.get("acq_time") or "").strip().zfill(4)
+            try:
+                lat = round(float(f.get("latitude")), 4)
+                lon = round(float(f.get("longitude")), 4)
+            except (ValueError, TypeError):
+                continue
+            entry = {
+                "event_id": eid,
+                "observation_id": f.get("observation_id"),
+                "persistence_days": f.get("persistence_days", 1),
+                "risk_level": f.get("risk_level"),
+                "risk_score": f.get("risk_score"),
+                "event_type": f.get("event_type")
+            }
+            lookup.setdefault((d, t, lat, lon), entry)
+            lookup.setdefault((d, lat, lon), entry)
+
+        # 2. Also incorporate Eastern India demo cache
+        demo_fires = DEMO_EVENTS_CACHE.get("fires") or []
+        for f in demo_fires:
+            eid = f.get("event_id")
+            if not eid:
+                continue
+            d = f.get("acq_date")
+            t = str(f.get("acq_time") or "").strip().zfill(4)
+            try:
+                lat = round(float(f.get("latitude")), 4)
+                lon = round(float(f.get("longitude")), 4)
+            except (ValueError, TypeError):
+                continue
+            entry = {
+                "event_id": eid,
+                "observation_id": f.get("observation_id"),
+                "persistence_days": f.get("persistence_days", 1),
+                "risk_level": f.get("risk_level"),
+                "risk_score": f.get("risk_score"),
+                "event_type": f.get("event_type") or "Multi-Observation Event"
+            }
+            lookup.setdefault((d, t, lat, lon), entry)
+            lookup.setdefault((d, lat, lon), entry)
+
+        HOTSPOT_EVENT_LOOKUP = lookup
+        return HOTSPOT_EVENT_LOOKUP
 
 
 def find_event(clean_id: str, mode: Optional[str] = None) -> Optional[dict]:
@@ -149,10 +302,6 @@ def find_event(clean_id: str, mode: Optional[str] = None) -> Optional[dict]:
 # =========================================================
 # CONFIGURATION & ENVIRONMENT
 # =========================================================
-
-# Load environment variables from backend/.env or current working directory
-ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
-load_dotenv(dotenv_path=ENV_FILE)
 
 logger = logging.getLogger("agnivision")
 if not logger.handlers:
@@ -1199,6 +1348,7 @@ def ml_metadata(version: Optional[str] = None):
 
 
 @app.get("/events/{event_id}")
+@app.get("/api/v1/events/{event_id}")
 def get_event_by_id(event_id: str, mode: Optional[str] = None):
     """
     Retrieve details, aggregated metadata, and all member observations for a specific persistent thermal event.
@@ -2006,6 +2156,35 @@ def get_temporal_hotspots(
         sort_order=sort
     )
 
+    lookup = _get_hotspot_event_lookup()
+    for rec in records:
+        d = rec.get("acq_date")
+        t = str(rec.get("acq_time") or "").strip().zfill(4)
+        try:
+            lat = round(float(rec.get("latitude")), 4)
+            lon = round(float(rec.get("longitude")), 4)
+        except (ValueError, TypeError):
+            lat, lon = None, None
+
+        match = None
+        if lat is not None and lon is not None:
+            match = lookup.get((d, t, lat, lon)) or lookup.get((d, lat, lon))
+
+        if match:
+            rec["event_id"] = match.get("event_id")
+            rec["observation_id"] = match.get("observation_id") or (f"OBS-H-{rec.get('id')}" if rec.get("id") else None)
+            rec["persistence_days"] = match.get("persistence_days", 1)
+            rec["event_type"] = match.get("event_type")
+            if match.get("risk_level") and not rec.get("risk_level"):
+                rec["risk_level"] = match.get("risk_level")
+            if match.get("risk_score") is not None and rec.get("risk_score") is None:
+                rec["risk_score"] = match.get("risk_score")
+        else:
+            rec["event_id"] = None
+            rec["observation_id"] = f"OBS-H-{rec.get('id')}" if rec.get("id") else None
+            rec["persistence_days"] = 1
+            rec["event_type"] = None
+
     return {
         "status": "success",
         "start_date": d_start.strftime("%Y-%m-%d"),
@@ -2084,6 +2263,31 @@ def get_temporal_hotspot_clusters(
         min_observations=min_observations
     )
 
+    lookup = _get_hotspot_event_lookup()
+    rec_event_map = {}
+    for rec in records:
+        d = rec.get("acq_date")
+        t = str(rec.get("acq_time") or "").strip().zfill(4)
+        try:
+            lat = round(float(rec.get("latitude")), 4)
+            lon = round(float(rec.get("longitude")), 4)
+        except (ValueError, TypeError):
+            lat, lon = None, None
+        if lat is not None and lon is not None:
+            m = lookup.get((d, t, lat, lon)) or lookup.get((d, lat, lon))
+            if m and rec.get("id") is not None:
+                rec_event_map[rec.get("id")] = m
+
+    for clu in result.get("clusters", []):
+        obs_ids = clu.get("observation_ids", [])
+        matched_entries = [rec_event_map[oid] for oid in obs_ids if oid in rec_event_map and rec_event_map[oid].get("event_id")]
+        if matched_entries:
+            clu["event_id"] = matched_entries[0].get("event_id")
+            clu["event_type"] = matched_entries[0].get("event_type")
+        else:
+            clu["event_id"] = None
+            clu["event_type"] = None
+
     return result
 
 
@@ -2135,6 +2339,10 @@ def sync_temporal_hotspots(payload: Optional[dict] = None):
 
     if res.get("status") == "error":
         raise HTTPException(status_code=400, detail=res.get("error"))
+
+    if res.get("status") in ("success", "partial_error"):
+        new_cnt = sync_fresh_firms_events()
+        res["new_persistent_events"] = new_cnt
 
     return res
 

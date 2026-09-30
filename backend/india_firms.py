@@ -143,6 +143,33 @@ class IndiaFirmsManager:
             logger.error(f"[INDIA_FIRMS] Could not save India events: {e}")
             return False
 
+    def save_india_observations(self, fires: List[Dict[str, Any]]) -> bool:
+        """
+        Saves updated India-wide observations to disk cache.
+        """
+        ensure_directories()
+        try:
+            temp_file = INDIA_OBSERVATIONS_FILE + ".tmp"
+            payload = {
+                "mode": "india",
+                "region": "India-wide National Coverage",
+                "bbox": INDIA_BBOX,
+                "bounds": {"west": 67.0, "south": 7.0, "east": 98.0, "north": 38.0},
+                "source": SOURCE,
+                "count": len(fires),
+                "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "fires": fires
+            }
+            with open(temp_file, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+            os.replace(temp_file, INDIA_OBSERVATIONS_FILE)
+            self._cached_india_data = payload
+            logger.info(f"[INDIA_FIRMS] Saved {len(fires)} India observations to disk cache.")
+            return True
+        except Exception as e:
+            logger.error(f"[INDIA_FIRMS] Could not save India observations cache: {e}")
+            return False
+
     def fetch_and_cache_india_observations(
         self,
         map_key: str,

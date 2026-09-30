@@ -1033,8 +1033,23 @@ export default function EventEvaluation({
                     </button>
                   )}
                   <span className={`panel-chip ${String(eventMeta.risk_level || "low").toLowerCase()}`}>
-                    {eventMeta.risk_level || "Low"}
+                    {eventMeta.risk_level || (eventMeta.event_type === "Single Observation Event" || eventMeta.observation_count === 1 ? "Unassessed" : "Low")}
                   </span>
+                  {(eventMeta.event_type === "Single Observation Event" || eventMeta.observation_count === 1) && (
+                    <span
+                      style={{
+                        background: "rgba(249, 115, 22, 0.15)",
+                        color: "#f97316",
+                        border: "1px solid rgba(249, 115, 22, 0.35)",
+                        padding: "3px 8px",
+                        borderRadius: "4px",
+                        fontSize: "11px",
+                        fontWeight: 700
+                      }}
+                    >
+                      Single Observation Event
+                    </span>
+                  )}
                   {mlClass && (
                     <a
                       href="#ai-ml-panel"
@@ -1064,12 +1079,16 @@ export default function EventEvaluation({
               <div className="eval-data-grid">
                 <div className="eval-data-row">
                   <span className="eval-data-label">Entity Classification</span>
-                  <strong className="eval-data-value">Thermal Event</strong>
+                  <strong className="eval-data-value">
+                    {eventMeta.event_type || (eventMeta.observation_count === 1 ? "Single Observation Event" : "Thermal Event")}
+                  </strong>
                 </div>
 
                 <div className="eval-data-row">
                   <span className="eval-data-label">Sequence Status</span>
-                  <strong className="eval-data-value highlight">Monitored Cluster</strong>
+                  <strong className="eval-data-value highlight">
+                    {eventMeta.event_type === "Single Observation Event" || eventMeta.observation_count === 1 ? "Single Observation" : "Monitored Cluster"}
+                  </strong>
                 </div>
 
                 <div className="eval-data-row">
@@ -1120,7 +1139,9 @@ export default function EventEvaluation({
                 <div className="eval-data-row">
                   <span className="eval-data-label">Prototype Risk Score</span>
                   <strong className="eval-data-value" style={{ color: riskColor(eventMeta.risk_level) }}>
-                    {eventMeta.risk_score} / 100
+                    {eventMeta.risk_score !== null && eventMeta.risk_score !== undefined
+                      ? `${eventMeta.risk_score} / 100`
+                      : "Not calculated"}
                   </strong>
                 </div>
 

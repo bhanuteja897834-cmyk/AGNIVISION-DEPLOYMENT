@@ -68,6 +68,95 @@ function MapViewport({ selectedFire }) {
   return null;
 }
 
+function findMatchingFire(selected, activeClustered, firmsHotspots) {
+  if (!selected) return null;
+
+  const selEvtId = selected.event_id ? String(selected.event_id).trim().toUpperCase() : null;
+  const selObsId = selected.observation_id ? String(selected.observation_id).trim().toUpperCase() : null;
+  const selId = selected.id != null ? String(selected.id) : null;
+
+  // 1. Prefer event_id for persistent / clustered events
+  if (selEvtId && selEvtId !== "N/A" && selEvtId !== "EVENT ID UNAVAILABLE") {
+    const matchInClusters = (activeClustered || []).find((f) => {
+      const eId = f?.event_id ? String(f.event_id).trim().toUpperCase() : null;
+      return eId === selEvtId;
+    });
+    if (matchInClusters) return matchInClusters;
+
+    const matchInHotspots = (firmsHotspots || []).find((h) => {
+      const eId = h?.event_id ? String(h.event_id).trim().toUpperCase() : null;
+      return eId === selEvtId;
+    });
+    if (matchInHotspots) return matchInHotspots;
+  }
+
+  // 2. Prefer observation_id / hotspot identifier for individual observations
+  if (selObsId && selObsId !== "N/A") {
+    const matchInClusters = (activeClustered || []).find((f) => {
+      const oId = f?.observation_id ? String(f.observation_id).trim().toUpperCase() : null;
+      return oId === selObsId;
+    });
+    if (matchInClusters) return matchInClusters;
+
+    const matchInHotspots = (firmsHotspots || []).find((h) => {
+      const oId = h?.observation_id ? String(h.observation_id).trim().toUpperCase() : null;
+      const hId = h?.id != null ? `OBS-H-${h.id}` : null;
+      return oId === selObsId || (hId && hId.toUpperCase() === selObsId);
+    });
+    if (matchInHotspots) return matchInHotspots;
+  }
+
+  // 3. Fallback to numeric / raw id
+  if (selId) {
+    const matchInClusters = (activeClustered || []).find(
+      (f) => f?.id != null && String(f.id) === selId
+    );
+    if (matchInClusters) return matchInClusters;
+
+    const matchInHotspots = (firmsHotspots || []).find(
+      (h) => h?.id != null && String(h.id) === selId
+    );
+    if (matchInHotspots) return matchInHotspots;
+  }
+
+  return null;
+}
+
+function normalizeMatchedFire(match) {
+  if (!match) return null;
+  return {
+    ...match,
+    id: match.id,
+    observation_id: match.observation_id || (match.id ? `OBS-H-${match.id}` : "N/A"),
+    event_id: match.event_id || null,
+    risk_score: match.risk_score ?? null,
+    event_type: match.event_type || null,
+    risk_level:
+      match.risk_level ||
+      (match.confidence === "h" || match.confidence === "high" ? "High" : "Moderate"),
+    persistence_days: match.persistence_days ?? 1,
+    brightness: match.brightness || match.bright_ti4,
+    frp: match.frp,
+    state: match.state || match.geographic_validation?.state || null,
+    district: match.district || match.geographic_validation?.district || null,
+    city: match.city || match.geographic_validation?.city || null,
+    geographic_validation: match.geographic_validation ? {
+      ...match.geographic_validation,
+      domain: match.geographic_validation.domain || match.domain || "LAND",
+      state: match.geographic_validation.state || match.state || null,
+      district: match.geographic_validation.district || match.district || null,
+      city: match.geographic_validation.city || match.city || null,
+      source: match.geographic_validation.source || "NOAA GLOBE 1km Land Mask / Natural Earth"
+    } : {
+      domain: match.domain || "LAND",
+      state: match.state || null,
+      district: match.district || null,
+      city: match.city || null,
+      source: "NOAA GLOBE 1km Land Mask / Natural Earth"
+    }
+  };
+}
+
 export default function GeoMap({
   fires = [],
   filteredFires = [],
@@ -189,11 +278,46 @@ export default function GeoMap({
     setHighlightedFacility(null);
   }, [selectedFire]);
 
+  // BUG-004: Reconcile active inspection selection when playback date or date range changes
   useEffect(() => {
-    if (closeIncident) {
-      closeIncident();
+    if (!selectedFire) return;
+
+    const targetDate = firmsPlaybackDate || firmsStartDate;
+    if (!targetDate) return;
+
+    const rawMatch = findMatchingFire(selectedFire, activeClusteredFires, firmsHotspots);
+
+    if (rawMatch) {
+      const isAlreadyCurrent =
+        selectedFire === rawMatch ||
+        (selectedFire.acq_date === targetDate &&
+          ((selectedFire.event_id && selectedFire.event_id === rawMatch.event_id) ||
+            (selectedFire.observation_id &&
+              selectedFire.observation_id === rawMatch.observation_id) ||
+            (selectedFire.id != null && rawMatch.id != null && selectedFire.id === rawMatch.id)));
+
+      if (!isAlreadyCurrent && selectIncident) {
+        selectIncident(normalizeMatchedFire(rawMatch));
+      }
+    } else {
+      // If FIRMS hotspots are still loading, wait until fetch settles before deciding
+      if (firmsLoading) return;
+
+      // Truly does not exist in the newly active playback state: close drawer cleanly
+      if (closeIncident) {
+        closeIncident();
+      }
     }
-  }, [firmsStartDate, firmsEndDate, firmsPlaybackDate]);
+  }, [
+    firmsPlaybackDate,
+    firmsStartDate,
+    activeClusteredFires,
+    firmsHotspots,
+    firmsLoading,
+    selectedFire,
+    selectIncident,
+    closeIncident
+  ]);
 
   const handleZoomFacility = (facility) => {
     setHighlightedFacility(facility);
@@ -513,28 +637,67 @@ export default function GeoMap({
                       </div>
                     )}
 
+                    {hotspot?.event_id && (
+                      <div className="popup-data-row">
+                        <span>Event ID</span>
+                        <strong style={{ color: "#f97316", fontFamily: "monospace" }}>{hotspot.event_id}</strong>
+                      </div>
+                    )}
+
                     <div className="popup-coordinates">
                       📍 {lat.toFixed(4)}, {lon.toFixed(4)}
                     </div>
 
-                    <div style={{ marginTop: "8px" }}>
+                    <div style={{ display: "flex", gap: "6px", marginTop: "8px" }}>
                       <button
                         className="popup-action"
                         onClick={() => selectIncident({
                           ...hotspot,
                           id: hotspot.id,
-                          observation_id: hotspot.id ? `OBS-H-${hotspot.id}` : "N/A",
-                          event_id: null,
-                          risk_level: hotspot.confidence === "h" || hotspot.confidence === "high" ? "High" : "Moderate",
-                          persistence_days: 1,
+                          observation_id: hotspot.observation_id || (hotspot.id ? `OBS-H-${hotspot.id}` : "N/A"),
+                          event_id: hotspot.event_id || null,
+                          risk_score: hotspot.risk_score ?? null,
+                          event_type: hotspot.event_type || null,
+                          risk_level: hotspot.risk_level || (hotspot.confidence === "h" || hotspot.confidence === "high" ? "High" : "Moderate"),
+                          persistence_days: hotspot.persistence_days ?? 1,
                           brightness: hotspot.brightness || hotspot.bright_ti4,
                           frp: hotspot.frp,
-                          geographic_validation: hotspot.geographic_validation || { domain: "LAND", state: hotspot.state || null }
+                          state: hotspot.state || hotspot.geographic_validation?.state || null,
+                          district: hotspot.district || hotspot.geographic_validation?.district || null,
+                          city: hotspot.city || hotspot.geographic_validation?.city || null,
+                          geographic_validation: hotspot.geographic_validation ? {
+                            ...hotspot.geographic_validation,
+                            domain: hotspot.geographic_validation.domain || hotspot.domain || "LAND",
+                            state: hotspot.geographic_validation.state || hotspot.state || null,
+                            district: hotspot.geographic_validation.district || hotspot.district || null,
+                            city: hotspot.geographic_validation.city || hotspot.city || null,
+                            source: hotspot.geographic_validation.source || "NOAA GLOBE 1km Land Mask / Natural Earth"
+                          } : {
+                            domain: hotspot.domain || "LAND",
+                            state: hotspot.state || null,
+                            district: hotspot.district || null,
+                            city: hotspot.city || null,
+                            source: "NOAA GLOBE 1km Land Mask / Natural Earth"
+                          }
                         })}
-                        style={{ width: "100%" }}
+                        style={{ flex: 1 }}
                       >
                         INSPECT
                       </button>
+                      {hotspot?.event_id && onOpenEvaluation && (
+                        <button
+                          className="popup-action"
+                          onClick={() => onOpenEvaluation(hotspot.event_id)}
+                          style={{
+                            flex: 1,
+                            background: "#ea580c",
+                            color: "#ffffff",
+                            borderColor: "#ea580c"
+                          }}
+                        >
+                          EVALUATE
+                        </button>
+                      )}
                     </div>
                   </div>
                 </Popup>
@@ -603,7 +766,14 @@ export default function GeoMap({
 
                     <div className="popup-data-row">
                       <span>Risk score</span>
-                      <strong>{fire?.risk_score ?? 0}/100</strong>
+                      <strong>
+                        {fire?.risk_score !== null &&
+                        fire?.risk_score !== undefined &&
+                        fire?.risk_score !== "" &&
+                        !Number.isNaN(Number(fire.risk_score))
+                          ? `${fire.risk_score}/100`
+                          : "Not calculated"}
+                      </strong>
                     </div>
 
                     <div className="popup-data-row">
