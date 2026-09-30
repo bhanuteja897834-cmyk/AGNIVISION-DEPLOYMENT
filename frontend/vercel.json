@@ -2,44 +2,44 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "rewrites": [
     {
-      "source": "/api/:path*",
-      "destination": "https://agnivision-deployment-production.up.railway.app/api/:path*"
+      "source": "/api/:path+",
+      "destination": "https://agnivision-deployment-production.up.railway.app/api/:path+"
     },
     {
-      "source": "/events/:path*",
-      "destination": "https://agnivision-deployment-production.up.railway.app/events/:path*"
+      "source": "/events/:path+",
+      "destination": "https://agnivision-deployment-production.up.railway.app/events/:path+"
     },
     {
       "source": "/events",
       "destination": "https://agnivision-deployment-production.up.railway.app/events"
     },
     {
-      "source": "/fires/:path*",
-      "destination": "https://agnivision-deployment-production.up.railway.app/fires/:path*"
+      "source": "/fires/:path+",
+      "destination": "https://agnivision-deployment-production.up.railway.app/fires/:path+"
     },
     {
       "source": "/fires",
       "destination": "https://agnivision-deployment-production.up.railway.app/fires"
     },
     {
-      "source": "/ml/:path*",
-      "destination": "https://agnivision-deployment-production.up.railway.app/ml/:path*"
+      "source": "/ml/:path+",
+      "destination": "https://agnivision-deployment-production.up.railway.app/ml/:path+"
     },
     {
       "source": "/ml",
       "destination": "https://agnivision-deployment-production.up.railway.app/ml"
     },
     {
-      "source": "/historical-baseline/:path*",
-      "destination": "https://agnivision-deployment-production.up.railway.app/historical-baseline/:path*"
+      "source": "/historical-baseline/:path+",
+      "destination": "https://agnivision-deployment-production.up.railway.app/historical-baseline/:path+"
     },
     {
       "source": "/historical-baseline",
       "destination": "https://agnivision-deployment-production.up.railway.app/historical-baseline"
     },
     {
-      "source": "/verified-events/:path*",
-      "destination": "https://agnivision-deployment-production.up.railway.app/verified-events/:path*"
+      "source": "/verified-events/:path+",
+      "destination": "https://agnivision-deployment-production.up.railway.app/verified-events/:path+"
     },
     {
       "source": "/verified-events",
