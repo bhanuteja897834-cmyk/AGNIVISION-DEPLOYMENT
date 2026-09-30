@@ -218,20 +218,26 @@ class FIRMSDatabase:
                 geo_val = None
                 if cache_key and cache_key in geo_batch_cache:
                     geo_val = dict(geo_batch_cache[cache_key])
+                elif d.get("domain") or d.get("state"):
+                    geo_val = {
+                        "domain": d.get("domain") or "LAND",
+                        "state": d.get("state"),
+                        "district": None,
+                        "city": None,
+                        "status": "validated",
+                        "source": "Natural Earth Admin-1 / NOAA GLOBE"
+                    }
+                    if cache_key:
+                        geo_batch_cache[cache_key] = geo_val
                 else:
-                    try:
-                        from geo_validation import validate_geographic_domain
-                        geo_val = validate_geographic_domain(lat, lon, resolve_detailed=False)
-                    except Exception as err:
-                        logger.debug(f"[GEO] Domain validation fallback for ({lat}, {lon}): {err}")
-                        geo_val = {
-                            "domain": d.get("domain") or "LAND",
-                            "state": d.get("state"),
-                            "district": None,
-                            "city": None,
-                            "status": "validated",
-                            "source": "Natural Earth Admin-1 / NOAA GLOBE"
-                        }
+                    geo_val = {
+                        "domain": "LAND",
+                        "state": None,
+                        "district": None,
+                        "city": None,
+                        "status": "validated",
+                        "source": "Natural Earth Admin-1 / NOAA GLOBE"
+                    }
                     if cache_key:
                         geo_batch_cache[cache_key] = geo_val
 

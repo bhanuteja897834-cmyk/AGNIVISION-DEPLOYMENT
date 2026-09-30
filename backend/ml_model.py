@@ -234,8 +234,9 @@ class MLModelService:
         self._sklearn_version: str = sklearn.__version__
         self._default_model_version: str = os.getenv("AGNIVISION_DEFAULT_MODEL_VERSION", MODEL_VERSION_V1)
 
-        # Load models on instantiation
-        self.load_model()
+        # Railway-safe startup: load only the configured default model.
+        # V2/V3 are loaded on demand when requested to prevent OOM kills within 1 GB limit.
+        self._ensure_model_loaded(self._default_model_version)
 
     @property
     def default_model_version(self) -> str:
@@ -250,13 +251,71 @@ class MLModelService:
                 self._default_model_version = MODEL_VERSION_V2
             else:
                 self._default_model_version = MODEL_VERSION_V1
+            self._ensure_model_loaded(self._default_model_version)
 
-    def load_model(self) -> bool:
-        """Loads V1, V2, and V3 models into memory."""
-        v1_ok = self._load_v1_model()
-        v2_ok = self._load_v2_model()
-        v3_ok = self._load_v3_model()
-        return v1_ok or v2_ok or v3_ok
+    def _unload_models_except(self, keep_version: str) -> None:
+        """Unload non-selected models to reduce memory usage within container limits."""
+        keep_version = self._normalize_version(keep_version)
+
+        unloaded = False
+        if keep_version != MODEL_VERSION_V1 and self._v1_model is not None:
+            self._v1_model = None
+            self._v1_is_loaded = False
+            unloaded = True
+
+        if keep_version != MODEL_VERSION_V2 and self._v2_model is not None:
+            self._v2_model = None
+            self._v2_is_loaded = False
+            unloaded = True
+
+        if keep_version != MODEL_VERSION_V3 and self._v3_model is not None:
+            self._v3_model = None
+            self._v3_is_loaded = False
+            unloaded = True
+
+        if unloaded:
+            import gc
+            gc.collect()
+            try:
+                import ctypes
+                ctypes.CDLL("libc.so.6").malloc_trim(0)
+            except Exception:
+                pass
+
+    def _ensure_model_loaded(self, version: Optional[str] = None) -> bool:
+        """
+        Ensures only the requested model version is loaded into memory.
+        Unloads any other models currently in memory to prevent exceeding Railway 1 GB RAM.
+        Returns True if the target model is loaded and ready, False otherwise.
+        """
+        norm_v = self._normalize_version(version)
+
+        if self.is_ready(norm_v):
+            return True
+
+        self._unload_models_except(norm_v)
+
+        if norm_v == MODEL_VERSION_V3:
+            return self._load_v3_model()
+
+        if norm_v == MODEL_VERSION_V2:
+            return self._load_v2_model()
+
+        return self._load_v1_model()
+
+    def is_available(self, version: Optional[str] = None) -> bool:
+        """Checks if a model version is either loaded or available on disk to be loaded."""
+        norm_v = self._normalize_version(version)
+        if norm_v == MODEL_VERSION_V3:
+            return self._v3_is_loaded or any(os.path.exists(p) for p in MODEL_CANDIDATE_PATHS_V3)
+        if norm_v == MODEL_VERSION_V2:
+            return self._v2_is_loaded or any(os.path.exists(p) for p in MODEL_CANDIDATE_PATHS_V2)
+        return self._v1_is_loaded or any(os.path.exists(p) for p in MODEL_CANDIDATE_PATHS_V1)
+
+    def load_model(self, version: Optional[str] = None) -> bool:
+        """Loads model into memory. By default loads only the configured default model."""
+        target = version or self._default_model_version
+        return self._ensure_model_loaded(target)
 
     def _load_v1_model(self) -> bool:
         """Safely loads V1 production model without modifying AGNIVISION_final_model.zip."""
@@ -475,6 +534,7 @@ class MLModelService:
         norm_v = self._normalize_version(version)
 
         if norm_v == MODEL_VERSION_V3:
+            self._ensure_model_loaded(MODEL_VERSION_V3)
             return {
                 "is_loaded": self._v3_is_loaded,
                 "model_version": MODEL_VERSION_V3,
@@ -490,6 +550,7 @@ class MLModelService:
             }
 
         if norm_v == MODEL_VERSION_V2:
+            self._ensure_model_loaded(MODEL_VERSION_V2)
             return {
                 "is_loaded": self._v2_is_loaded,
                 "model_version": MODEL_VERSION_V2,
@@ -505,6 +566,7 @@ class MLModelService:
             }
 
         # V1 metadata (Preserves exact schema for test_01 and test_08)
+        self._ensure_model_loaded(MODEL_VERSION_V1)
         return {
             "is_loaded": self._v1_is_loaded,
             "model_version": MODEL_VERSION_V1,
@@ -516,8 +578,8 @@ class MLModelService:
             "expected_features": self._v1_feature_names,
             "feature_count": len(self._v1_feature_names),
             "error": self._v1_load_error,
-            "v2_candidate_available": self._v2_is_loaded,
-            "v2_model_version": MODEL_VERSION_V2 if self._v2_is_loaded else None
+            "v2_candidate_available": self.is_available(MODEL_VERSION_V2),
+            "v2_model_version": MODEL_VERSION_V2 if self.is_available(MODEL_VERSION_V2) else None
         }
 
     def _get_cell_key(self, lat: float, lon: float) -> Tuple[float, float]:
@@ -778,17 +840,21 @@ class MLModelService:
                     "features_used": None,
                     "model_version": None
                 }
+            self._ensure_model_loaded(target_version)
             features_dict = {f: v for f, v in zip(expected_feats, vector)}
         else:
             # Observation dictionary input
             target_version = norm_v
-            # If target V3 or V2 requested but not ready, check fallback
+            # Ensure requested target model is loaded into memory on demand
+            self._ensure_model_loaded(target_version)
+
+            # If target V3 or V2 requested but not ready after load attempt, check fallback
             if target_version == MODEL_VERSION_V3 and not self.is_ready(MODEL_VERSION_V3):
-                if self.is_ready(MODEL_VERSION_V2):
+                if self._ensure_model_loaded(MODEL_VERSION_V2):
                     logger.warning("[ML_MODEL] V3 model requested but not loaded. Falling back to V2 model.")
                     target_version = MODEL_VERSION_V2
                     fallback_used = True
-                elif self.is_ready(MODEL_VERSION_V1):
+                elif self._ensure_model_loaded(MODEL_VERSION_V1):
                     logger.warning("[ML_MODEL] V3 model requested but not loaded. Falling back to V1 production model.")
                     target_version = MODEL_VERSION_V1
                     fallback_used = True
@@ -803,7 +869,7 @@ class MLModelService:
                         "model_version": MODEL_VERSION_V3
                     }
             elif target_version == MODEL_VERSION_V2 and not self.is_ready(MODEL_VERSION_V2):
-                if self.is_ready(MODEL_VERSION_V1):
+                if self._ensure_model_loaded(MODEL_VERSION_V1):
                     logger.warning("[ML_MODEL] V2 model requested but not loaded. Falling back to V1 production model.")
                     target_version = MODEL_VERSION_V1
                     fallback_used = True

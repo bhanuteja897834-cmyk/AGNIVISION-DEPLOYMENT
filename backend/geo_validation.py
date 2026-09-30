@@ -43,7 +43,6 @@ import os
 import threading
 from typing import Any, Dict, Optional, Tuple
 
-from global_land_mask import globe
 import numpy as np
 import requests
 from shapely.geometry import Point, shape
@@ -230,8 +229,75 @@ def validate_geographic_domain(
             "confidence": None
         }
 
-    # 1. Check planetary ocean vs continental land using NOAA GLOBE 1km mask
+    point = Point(lon, lat)
+
+    # 1. Check for Inland Water Bodies (Lakes & Reservoirs) using Natural Earth prepped geometries
+    for lake_prep, lake_name in _LAKES_PREPPED:
+        if lake_prep.contains(point):
+            # Resolve State for inland water body if inside India
+            matched_state = None
+            for state_prep, state_name in _STATES_PREPPED:
+                if state_prep.contains(point):
+                    matched_state = state_name
+                    break
+
+            return {
+                "domain": "INLAND_WATER",
+                "status": "validated",
+                "state": matched_state or "Not applicable",
+                "district": None,
+                "city": lake_name,
+                "source": "Natural Earth 10m Lakes & Reservoirs",
+                "confidence": None
+            }
+
+    # 2. Fast-path: Check Indian State & UT terrestrial boundaries using Shapely prepared geometries
+    # If point is inside an Indian state polygon, it is definitively continental LAND.
+    matched_state = None
+    for state_prep, state_name in _STATES_PREPPED:
+        if state_prep.contains(point):
+            matched_state = state_name
+            break
+
+    if matched_state:
+        district = None
+        city = None
+        source = "NOAA GLOBE 1km Land Mask / Natural Earth"
+
+        # Check local geocache first
+        cached_info = _GEO_CACHE.get(_cache_key(lat, lon))
+        if cached_info:
+            district = cached_info.get("district")
+            city = cached_info.get("city")
+            if cached_info.get("state") and not matched_state:
+                matched_state = cached_info["state"]
+            source = "NOAA GLOBE / Natural Earth / OpenStreetMap"
+
+        # Query remote Nominatim reverse geocode if specifically requested and not yet cached
+        elif resolve_detailed:
+            remote_info = _query_nominatim(lat, lon)
+            if remote_info.get("district"):
+                district = remote_info["district"]
+            if remote_info.get("city"):
+                city = remote_info["city"]
+            if remote_info.get("state") and not matched_state:
+                matched_state = remote_info["state"]
+            if district or city:
+                source = "NOAA GLOBE / Natural Earth / OpenStreetMap"
+
+        return {
+            "domain": "LAND",
+            "status": "validated",
+            "state": matched_state,
+            "district": district,
+            "city": city,
+            "source": source,
+            "confidence": None
+        }
+
+    # 3. For coordinates outside Indian state boundaries, lazily query NOAA GLOBE 1km mask
     try:
+        from global_land_mask import globe
         is_ocean = bool(globe.is_ocean(lat, lon))
     except Exception as e:
         logger.warning(f"[GEO] GLOBE mask lookup failed for ({lat}, {lon}): {e}")
@@ -245,7 +311,7 @@ def validate_geographic_domain(
             "confidence": None
         }
 
-    # 2. Oceanic / Marine domain handling
+    # 4. Oceanic / Marine domain handling
     if is_ocean:
         # Check proximity to coastline (5 km distance buffer)
         lat_idx = globe.lat_to_index(lat)
@@ -282,39 +348,11 @@ def validate_geographic_domain(
                 "confidence": None
             }
 
-    # 3. Check for Inland Water Bodies (Lakes & Reservoirs)
-    point = Point(lon, lat)
-    for lake_prep, lake_name in _LAKES_PREPPED:
-        if lake_prep.contains(point):
-            # Resolve State for inland water body if inside India
-            matched_state = None
-            for state_prep, state_name in _STATES_PREPPED:
-                if state_prep.contains(point):
-                    matched_state = state_name
-                    break
-
-            return {
-                "domain": "INLAND_WATER",
-                "status": "validated",
-                "state": matched_state or "Not applicable",
-                "district": None,
-                "city": lake_name,
-                "source": "Natural Earth 10m Lakes & Reservoirs",
-                "confidence": None
-            }
-
-    # 4. Continental Land Domain: Resolve Indian State and Administrative boundaries
-    matched_state = None
-    for state_prep, state_name in _STATES_PREPPED:
-        if state_prep.contains(point):
-            matched_state = state_name
-            break
-
+    # Continental land outside Indian state polygons
     district = None
     city = None
     source = "NOAA GLOBE 1km Land Mask / Natural Earth"
 
-    # Check local geocache first
     cached_info = _GEO_CACHE.get(_cache_key(lat, lon))
     if cached_info:
         district = cached_info.get("district")
@@ -323,7 +361,6 @@ def validate_geographic_domain(
             matched_state = cached_info["state"]
         source = "NOAA GLOBE / Natural Earth / OpenStreetMap"
 
-    # Query remote Nominatim reverse geocode if specifically requested and not yet cached
     elif resolve_detailed:
         remote_info = _query_nominatim(lat, lon)
         if remote_info.get("district"):

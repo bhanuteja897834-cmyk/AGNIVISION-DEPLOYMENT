@@ -1362,9 +1362,9 @@ def get_event_by_id(event_id: str, mode: Optional[str] = None):
     event_copy = dict(target_event)
     try:
         event_copy["ml_prediction"] = ml_model_service.predict_event(target_event)
-        if ml_model_service.is_ready("v2"):
+        if ml_model_service.is_ready("v2") or ml_model_service.is_available("v2"):
             event_copy["ml_prediction_v2"] = ml_model_service.predict_event(target_event, model_version="v2")
-        if ml_model_service.is_ready("v3"):
+        if ml_model_service.is_ready("v3") or ml_model_service.is_available("v3"):
             event_copy["ml_prediction_v3"] = ml_model_service.predict_event(target_event, model_version="v3")
     except Exception as e:
         logger.warning(f"[ML_MODEL] Could not compute ML prediction for event {clean_id}: {e}")
