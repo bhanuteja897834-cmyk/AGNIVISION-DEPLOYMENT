@@ -6,3 +6,13 @@ frontend/node_modules
 __pycache__
 .pytest_cache
 scratch
+
+# ML training datasets - not required at runtime
+backend/data/ml_training_v2/
+backend/data/ml_training_v3/
+
+# Large historical/raw datasets - not required by production API
+backend/data/historical_firms/
+
+# Runtime database
+backend/data/agnivision.db
