@@ -14,6 +14,7 @@ const LABEL_BADGES = {
 
 export default function VerificationView({
   fires = [],
+  dataMode = "india",
   verifiedEvents = [],
   loadingVerified = false,
   onSelectObservation,
@@ -39,7 +40,8 @@ export default function VerificationView({
       try {
         setLoadingEvents(true);
         setEventsError(null);
-        const res = await fetch(`${API_BASE}/events`);
+        const modeParam = dataMode ? `?mode=${dataMode}` : "?mode=india";
+        const res = await fetch(`${API_BASE}/events${modeParam}`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         if (active && Array.isArray(data?.events)) {
@@ -55,7 +57,7 @@ export default function VerificationView({
     return () => {
       active = false;
     };
-  }, []);
+  }, [dataMode]);
 
   // Cache of authoritative rule-based classifications
   const [classifications, setClassifications] = useState({});
