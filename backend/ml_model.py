@@ -44,6 +44,7 @@ import logging
 import statistics
 import io
 import zipfile
+import threading
 from typing import Dict, Any, List, Optional, Tuple, Union
 
 # ---------------------------------------------------------------------------
@@ -233,6 +234,7 @@ class MLModelService:
 
         self._sklearn_version: str = sklearn.__version__
         self._default_model_version: str = os.getenv("AGNIVISION_DEFAULT_MODEL_VERSION", MODEL_VERSION_V1)
+        self._load_lock = threading.Lock()
 
         # Railway-safe startup: load only the configured default model.
         # V2/V3 are loaded on demand when requested to prevent OOM kills within 1 GB limit.
@@ -293,15 +295,19 @@ class MLModelService:
         if self.is_ready(norm_v):
             return True
 
-        self._unload_models_except(norm_v)
+        with self._load_lock:
+            if self.is_ready(norm_v):
+                return True
 
-        if norm_v == MODEL_VERSION_V3:
-            return self._load_v3_model()
+            self._unload_models_except(norm_v)
 
-        if norm_v == MODEL_VERSION_V2:
-            return self._load_v2_model()
+            if norm_v == MODEL_VERSION_V3:
+                return self._load_v3_model()
 
-        return self._load_v1_model()
+            if norm_v == MODEL_VERSION_V2:
+                return self._load_v2_model()
+
+            return self._load_v1_model()
 
     def is_available(self, version: Optional[str] = None) -> bool:
         """Checks if a model version is either loaded or available on disk to be loaded."""

@@ -194,22 +194,41 @@ class TestMLModelV3Integration(unittest.TestCase):
         self.assertEqual(sorted(data.get("classes", [])), sorted(TARGET_CLASSES_V3))
 
     def test_09_api_events_has_v3_prediction(self):
-        """9. Event detail endpoint /events/{event_id} includes both ml_prediction and ml_prediction_v3."""
+        """9. Event detail endpoint /events/{event_id} respects single-model residency and lazy loads V3."""
+        svc = getattr(main_module, "ml_model_service", ml_model_service)
+        # Ensure clean state with V2 resident
+        svc.load_model(MODEL_VERSION_V2)
+        self.assertTrue(svc.is_ready("v2"))
+
+        # 1. GET /events/{id} successfully returns
         resp = self.client.get("/events/EVT-000029")
         self.assertEqual(resp.status_code, 200)
         data = resp.json()
 
-        # ml_prediction_v2 is V2 Candidate B
+        # 2. ml_prediction_v2 is present when V2 is resident
         ml_v2 = data.get("ml_prediction_v2")
         self.assertIsNotNone(ml_v2)
         self.assertEqual(ml_v2.get("model_version"), MODEL_VERSION_V2)
         self.assertEqual(len(ml_v2.get("probabilities", {})), 4)
 
-        # ml_prediction_v3 is candidate V3
-        ml_v3 = data.get("ml_prediction_v3")
-        self.assertIsNotNone(ml_v3)
-        self.assertEqual(ml_v3.get("model_version"), MODEL_VERSION_V3)
-        self.assertEqual(len(ml_v3.get("probabilities", {})), 6)
+        # 3. V3 is NOT required to be simultaneously resident with V2
+        # 4. The endpoint does NOT trigger V3 loading merely because the V3 model exists on disk
+        self.assertFalse(svc.is_ready("v3"))
+        ml_v3_passive = data.get("ml_prediction_v3")
+        self.assertIsNone(ml_v3_passive)
+
+        # 5. Independently verify V3 through the explicit V3-specific API endpoint
+        # 6. Confirm explicit V3 inference still works
+        resp_v3 = self.client.get("/ml/predict?event_id=EVT-000029&model_version=v3")
+        self.assertEqual(resp_v3.status_code, 200)
+        data_v3 = resp_v3.json()
+        self.assertEqual(data_v3.get("status"), "ready")
+        self.assertEqual(data_v3.get("model_version"), MODEL_VERSION_V3)
+        self.assertEqual(len(data_v3.get("probabilities", {})), 6)
+
+        # 7. Confirm V2 and V3 are NOT simultaneously resident
+        self.assertTrue(svc.is_ready("v3"))
+        self.assertFalse(svc.is_ready("v2"))
 
 
 if __name__ == "__main__":

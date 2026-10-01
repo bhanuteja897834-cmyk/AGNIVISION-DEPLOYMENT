@@ -86,7 +86,7 @@ def assess_event(
     event_id = event.get("event_id") or "UNKNOWN_EVENT"
 
     # 1. ML Prediction
-    ml_result = ml_model_service.predict_event(event)
+    ml_result = ml_model_service.predict_event(event, model_version="v2")
     ml_class = ml_result.get("predicted_class") or "UNAVAILABLE"
     ml_confidence = ml_result.get("confidence") or 0.0
     ml_probs = ml_result.get("probabilities") or {}
