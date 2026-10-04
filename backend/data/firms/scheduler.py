@@ -199,8 +199,8 @@ class FIRMSAutoSyncScheduler:
         )
         self._update_next_sync_time()
 
-        # Grace period before initial startup sync to ensure full application initialization
-        if not self._stop_event.wait(timeout=10.0):
+        # Grace period before initial startup sync to ensure full application initialization and healthcheck readiness
+        if not self._stop_event.wait(timeout=60.0):
             try:
                 logger.info("[FIRMS_SYNC] Executing initial startup synchronization...")
                 self.trigger_sync(is_manual=False)

@@ -60,6 +60,37 @@ _LAKES_PREPPED = []
 _GEO_CACHE: Dict[str, Dict[str, Any]] = {}
 _INITIALIZED = False
 
+# Memory-efficient regional NOAA GLOBE mask cache (India / South Asia region)
+_REGIONAL_GLOBE_MASK: Optional[np.ndarray] = None
+_REGIONAL_GLOBE_META: Optional[Dict[str, Any]] = None
+_REGIONAL_GLOBE_INITIALIZED = False
+
+
+def _init_regional_globe():
+    """Lazily load regional NOAA GLOBE mask (17 MB instead of 890 MB full globe)."""
+    global _REGIONAL_GLOBE_MASK, _REGIONAL_GLOBE_META, _REGIONAL_GLOBE_INITIALIZED
+    if _REGIONAL_GLOBE_INITIALIZED:
+        return
+    _REGIONAL_GLOBE_INITIALIZED = True
+    mask_file = os.path.join(DATA_DIR, "india_globe_mask.npz")
+    if os.path.exists(mask_file):
+        try:
+            with np.load(mask_file) as d:
+                _REGIONAL_GLOBE_MASK = d["mask"]
+                _REGIONAL_GLOBE_META = {
+                    "min_lat_i": int(d["min_lat_i"]),
+                    "max_lat_i": int(d["max_lat_i"]),
+                    "min_lon_i": int(d["min_lon_i"]),
+                    "max_lon_i": int(d["max_lon_i"]),
+                    "lat_0": float(d["lat_0"]),
+                    "lat_step": float(d["lat_step"]),
+                    "lon_0": float(d["lon_0"]),
+                    "lon_step": float(d["lon_step"])
+                }
+            logger.info("[GEO] Loaded regional NOAA GLOBE 1km land-ocean mask for India.")
+        except Exception as e:
+            logger.warning(f"[GEO] Failed loading regional GLOBE mask: {e}")
+
 
 def _init_spatial_data():
     """Load local Natural Earth GeoJSON layers into memory with Shapely spatial indexing."""
@@ -296,9 +327,63 @@ def validate_geographic_domain(
         }
 
     # 3. For coordinates outside Indian state boundaries, lazily query NOAA GLOBE 1km mask
+    _init_regional_globe()
+    is_ocean = False
+    near_land = False
+
     try:
-        from global_land_mask import globe
-        is_ocean = bool(globe.is_ocean(lat, lon))
+        if _REGIONAL_GLOBE_MASK is not None and _REGIONAL_GLOBE_META is not None:
+            lat_0 = _REGIONAL_GLOBE_META["lat_0"]
+            lat_step = _REGIONAL_GLOBE_META["lat_step"]
+            lon_0 = _REGIONAL_GLOBE_META["lon_0"]
+            lon_step = _REGIONAL_GLOBE_META["lon_step"]
+            min_lat_i = _REGIONAL_GLOBE_META["min_lat_i"]
+            max_lat_i = _REGIONAL_GLOBE_META["max_lat_i"]
+            min_lon_i = _REGIONAL_GLOBE_META["min_lon_i"]
+            max_lon_i = _REGIONAL_GLOBE_META["max_lon_i"]
+
+            lat_idx = int((lat - lat_0) / lat_step)
+            lon_idx = int((lon - lon_0) / lon_step)
+
+            if min_lat_i <= lat_idx <= max_lat_i and min_lon_i <= lon_idx <= max_lon_i:
+                rel_lat = lat_idx - min_lat_i
+                rel_lon = lon_idx - min_lon_i
+                is_ocean = bool(_REGIONAL_GLOBE_MASK[rel_lat, rel_lon])
+
+                if is_ocean:
+                    radius_pixels = 6
+                    h_sub, w_sub = _REGIONAL_GLOBE_MASK.shape
+                    window = _REGIONAL_GLOBE_MASK[
+                        max(0, rel_lat - radius_pixels) : min(h_sub, rel_lat + radius_pixels + 1),
+                        max(0, rel_lon - radius_pixels) : min(w_sub, rel_lon + radius_pixels + 1)
+                    ]
+                    near_land = bool(np.any(window == 0))
+            else:
+                from global_land_mask import globe
+                is_ocean = bool(globe.is_ocean(lat, lon))
+                if is_ocean:
+                    lat_i = globe.lat_to_index(lat)
+                    lon_i = globe.lon_to_index(lon)
+                    radius_pixels = 6
+                    h, w = globe._mask.shape
+                    sub_m = globe._mask[
+                        max(0, lat_i - radius_pixels) : min(h, lat_i + radius_pixels + 1),
+                        max(0, lon_i - radius_pixels) : min(w, lon_i + radius_pixels + 1)
+                    ]
+                    near_land = bool(np.any(sub_m == 0))
+        else:
+            from global_land_mask import globe
+            is_ocean = bool(globe.is_ocean(lat, lon))
+            if is_ocean:
+                lat_idx = globe.lat_to_index(lat)
+                lon_idx = globe.lon_to_index(lon)
+                radius_pixels = 6
+                h, w = globe._mask.shape
+                sub_mask = globe._mask[
+                    max(0, lat_idx - radius_pixels) : min(h, lat_idx + radius_pixels + 1),
+                    max(0, lon_idx - radius_pixels) : min(w, lon_idx + radius_pixels + 1)
+                ]
+                near_land = bool(np.any(sub_mask == 0))
     except Exception as e:
         logger.warning(f"[GEO] GLOBE mask lookup failed for ({lat}, {lon}): {e}")
         return {
@@ -313,20 +398,6 @@ def validate_geographic_domain(
 
     # 4. Oceanic / Marine domain handling
     if is_ocean:
-        # Check proximity to coastline (5 km distance buffer)
-        lat_idx = globe.lat_to_index(lat)
-        lon_idx = globe.lon_to_index(lon)
-        # GLOBE resolution is ~0.00833 deg per pixel (~925m at equator)
-        # Radius 6 pixels corresponds to ~5.5 km buffer
-        radius_pixels = 6
-        h, w = globe._mask.shape
-        sub_mask = globe._mask[
-            max(0, lat_idx - radius_pixels) : min(h, lat_idx + radius_pixels + 1),
-            max(0, lon_idx - radius_pixels) : min(w, lon_idx + radius_pixels + 1)
-        ]
-        # In globe._mask, 0 = Land, 1 = Ocean
-        near_land = bool(np.any(sub_mask == 0))
-
         if near_land:
             return {
                 "domain": "COASTAL_NEAR_SHORE",

@@ -11,8 +11,8 @@ scratch
 backend/data/ml_training_v2/
 backend/data/ml_training_v3/
 
-# Large historical/raw datasets - not required by production API
-backend/data/historical_firms/
+# Large historical/raw datasets - only include processed baseline JSON, exclude raw CSVs
+backend/data/historical_firms/*.csv
 
 # Runtime database
 backend/data/agnivision.db
