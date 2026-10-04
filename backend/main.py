@@ -72,41 +72,60 @@ def sync_fresh_firms_events() -> int:
         if not india_events:
             return 0
         try:
-            # Scale fix: Query specifically records requiring association instead of a hardcoded clamp
-            db_hotspots = firms_db.query_unassociated_hotspots(limit=10000)
-            if not db_hotspots:
-                return 0
+            # Scalable Pipeline: query records requiring association (WHERE event_id IS NULL)
+            # and process them in bounded batches until all unassociated records are associated
+            batch_size = 2000
+            total_new_events = 0
+            total_id_updates = 0
+            any_updated = False
 
-            existing_fires = INDIA_EVENTS_CACHE.get("fires") or []
-            updated_events, updated_fires, new_cnt = associate_fresh_firms_hotspots(
-                hotspot_records=db_hotspots,
-                existing_events=india_events,
-                existing_fires=existing_fires
-            )
+            while True:
+                db_hotspots = firms_db.query_unassociated_hotspots(limit=batch_size, enrich_geo=False)
+                if not db_hotspots:
+                    break
 
-            # Persist newly minted or linked event_ids back into SQLite database
-            id_updates = []
-            for h in db_hotspots:
-                eid = h.get("event_id")
-                hid = h.get("id")
-                if eid and hid:
-                    id_updates.append((eid, hid))
-            if id_updates:
-                firms_db.update_hotspot_event_ids(id_updates)
+                existing_fires = INDIA_EVENTS_CACHE.get("fires") or []
+                updated_events, updated_fires, new_cnt = associate_fresh_firms_hotspots(
+                    hotspot_records=db_hotspots,
+                    existing_events=india_events,
+                    existing_fires=existing_fires
+                )
 
-            if new_cnt > 0 or len(updated_fires) > len(existing_fires):
-                INDIA_EVENTS_CACHE["events"] = updated_events
-                INDIA_EVENTS_CACHE["fires"] = updated_fires
-                india_firms_manager.save_india_events(updated_events, total_observations=len(updated_fires))
-                india_firms_manager.save_india_observations(updated_fires)
+                # Persist newly minted or linked event_ids back into SQLite database
+                id_updates = []
+                for h in db_hotspots:
+                    eid = h.get("event_id")
+                    hid = h.get("id")
+                    if eid and hid:
+                        id_updates.append((eid, hid))
+                if id_updates:
+                    firms_db.update_hotspot_event_ids(id_updates)
+                    total_id_updates += len(id_updates)
+
+                total_new_events += new_cnt
+                if new_cnt > 0 or len(updated_fires) > len(existing_fires):
+                    any_updated = True
+                    india_events = updated_events
+                    INDIA_EVENTS_CACHE["events"] = updated_events
+                    INDIA_EVENTS_CACHE["fires"] = updated_fires
+
+                # If batch size returned fewer records than requested or no IDs were updated, break to avoid looping
+                if len(db_hotspots) < batch_size or not id_updates:
+                    break
+
+            if any_updated or total_id_updates > 0:
+                final_fires = INDIA_EVENTS_CACHE.get("fires") or []
+                final_events = INDIA_EVENTS_CACHE.get("events") or []
+                india_firms_manager.save_india_events(final_events, total_observations=len(final_fires))
+                india_firms_manager.save_india_observations(final_fires)
                 with HOTSPOT_EVENT_LOOKUP_LOCK:
                     HOTSPOT_EVENT_LOOKUP = None
                 logger.info(
                     f"[EVENT_ENGINE] Fresh FIRMS association pipeline complete: "
-                    f"{new_cnt} new persistent events created, {len(updated_events)} total persistent events, "
-                    f"{len(updated_fires)} total clustered observations, {len(id_updates)} db records assigned event_id."
+                    f"{total_new_events} new persistent events created, {len(final_events)} total persistent events, "
+                    f"{len(final_fires)} total clustered observations, {total_id_updates} db records assigned event_id."
                 )
-            return new_cnt
+            return total_new_events
         except Exception as e:
             logger.warning(f"[EVENT_ENGINE] Error in sync_fresh_firms_events: {e}")
             return 0
@@ -2218,11 +2237,7 @@ def get_historical_baseline_status(mode: Optional[str] = None):
     return mgr.get_status()
 
 
-# Pre-warm events intelligence layer from authoritative demo snapshot
-try:
-    _ensure_events_cache()
-except Exception as e:
-    logger.warning(f"[EVENTS] Pre-warm failed: {e}")
+# Events intelligence layer initializes lazily on-demand when requested by endpoints
 
 
 # =========================================================

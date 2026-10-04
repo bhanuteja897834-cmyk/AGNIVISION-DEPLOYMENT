@@ -152,11 +152,13 @@ class FIRMSDatabase:
         limit: Optional[int] = 1000,
         offset: int = 0,
         sort_order: str = "ASC",
-        unassociated_only: bool = False
+        unassociated_only: bool = False,
+        enrich_geo: bool = True
     ) -> Tuple[int, List[Dict[str, Any]]]:
         """
         Queries hotspots within an inclusive date range [start_date, end_date].
         Supports optional filtering by source, satellite, spatial bbox, and unassociated status.
+        Supports enrich_geo=False to bypass on-the-fly GIS validation for performance/memory.
         Returns:
             Tuple[int, List[Dict[str, Any]]]: (total_matching_count, records)
         """
@@ -254,7 +256,7 @@ class FIRMSDatabase:
                     }
                     if cache_key:
                         geo_batch_cache[cache_key] = geo_val
-                elif validate_geo and lat is not None and lon is not None:
+                elif enrich_geo and validate_geo and lat is not None and lon is not None:
                     # Dynamically resolve state if unassigned in database
                     try:
                         resolved = validate_geo(float(lat), float(lon))
@@ -332,14 +334,15 @@ class FIRMSDatabase:
             )
             return cursor.rowcount
 
-    def query_unassociated_hotspots(self, limit: int = 5000, offset: int = 0) -> List[Dict[str, Any]]:
+    def query_unassociated_hotspots(self, limit: int = 5000, offset: int = 0, enrich_geo: bool = False) -> List[Dict[str, Any]]:
         """Queries hotspots where event_id is NULL or empty and returns list of records."""
         _, records = self.query_hotspots(
             start_date="2020-01-01",
             end_date="2035-01-01",
             limit=limit,
             offset=offset,
-            unassociated_only=True
+            unassociated_only=True,
+            enrich_geo=enrich_geo
         )
         return records
 
