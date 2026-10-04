@@ -297,8 +297,14 @@ export default function IncidentInspectionDrawer({
             </div>
             <div className="table-row">
               <span className="row-label">Event ID</span>
-              <span className="row-value" style={{ fontWeight: 700, color: "#f97316", fontFamily: "monospace" }}>
-                {selectedFire?.event_id || "Event ID unavailable"}
+              <span className="row-value">
+                {hasValidEventId ? (
+                  <span style={{ fontWeight: 700, color: "#f97316", fontFamily: "monospace" }}>
+                    {selectedFire?.event_id}
+                  </span>
+                ) : (
+                  <span className="no-event-tag">NO PERSISTENT EVENT</span>
+                )}
               </span>
             </div>
             <div className="table-row">
@@ -646,13 +652,13 @@ export default function IncidentInspectionDrawer({
                 type="button"
                 className="drawer-primary-action-btn btn-evaluate-event disabled"
                 disabled
-                title="Event evaluation requires a multi-pass clustered event assignment"
+                title="Event evaluation becomes available when this observation is associated with a persistent event."
               >
-                <span className="btn-action-icon">⚠</span>
-                <span>Event Evaluation Unavailable</span>
+                <span className="btn-action-icon">ℹ</span>
+                <span>No Persistent Event</span>
               </button>
               <p className="eval-unavailable-hint">
-                Discrete observation without persistent cluster assignment.
+                This thermal observation has not been associated with a persistent incident cluster. Event evaluation becomes available when this observation is associated with a persistent event.
               </p>
             </div>
           )}

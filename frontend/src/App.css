@@ -622,35 +622,37 @@ input {
 .firms-count-display {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
+  padding: 2px 0;
 }
 
 .firms-count-row {
   display: flex;
   align-items: baseline;
   justify-content: center;
-  gap: 4px;
+  gap: 6px;
 }
 
 .firms-count-number {
-  font-size: 15px;
+  font-size: 17px;
   font-weight: 900;
   color: #ea580c;
   line-height: 1;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 .firms-count-label {
-  font-size: 9px;
-  font-weight: 700;
-  color: #64748b;
+  font-size: 8.5px;
+  font-weight: 800;
+  color: #475569;
   text-transform: uppercase;
-  letter-spacing: 0.5px;
+  letter-spacing: 0.6px;
 }
 
 .firms-date-badge {
   font-size: 8.5px;
   font-weight: 700;
-  color: #475569;
+  color: #64748b;
   letter-spacing: 0.2px;
 }
 
@@ -4510,6 +4512,19 @@ input {
   border: 1px solid;
 }
 
+.no-event-tag {
+  display: inline-block;
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  color: #64748b;
+  font-family: inherit;
+}
+
 .domain-highlight {
   font-weight: 700;
   color: #0f172a;
@@ -5653,6 +5668,12 @@ input {
 }
 
 [data-theme="dark"] .eval-unavailable-hint {
+  color: #94a3b8;
+}
+
+[data-theme="dark"] .no-event-tag {
+  background: #1e293b;
+  border-color: #334155;
   color: #94a3b8;
 }
 

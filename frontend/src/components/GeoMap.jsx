@@ -52,11 +52,19 @@ function MapViewport({ selectedFire }) {
       });
     };
 
+    const handleInspectIncident = () => {
+      map.closePopup();
+    };
+
     window.addEventListener("agnivision-search-coordinate", handleSearch);
     window.addEventListener("agnivision-zoom-facility", handleZoomFacility);
+    window.addEventListener("agnivision-inspect-incident", handleInspectIncident);
+    window.__AGNIVISION_MAP__ = map;
     return () => {
       window.removeEventListener("agnivision-search-coordinate", handleSearch);
       window.removeEventListener("agnivision-zoom-facility", handleZoomFacility);
+      window.removeEventListener("agnivision-inspect-incident", handleInspectIncident);
+      delete window.__AGNIVISION_MAP__;
     };
   }, [map]);
 
@@ -657,7 +665,9 @@ export default function GeoMap({
                     <div style={{ display: "flex", gap: "6px", marginTop: "8px" }}>
                       <button
                         className="popup-action"
-                        onClick={() => selectIncident({
+                        onClick={() => {
+                          window.dispatchEvent(new CustomEvent("agnivision-inspect-incident"));
+                          selectIncident({
                           ...hotspot,
                           id: hotspot.id,
                           observation_id: hotspot.observation_id || (hotspot.id ? `OBS-H-${hotspot.id}` : "N/A"),
@@ -685,7 +695,8 @@ export default function GeoMap({
                             city: hotspot.city || null,
                             source: "NOAA GLOBE 1km Land Mask / Natural Earth"
                           }
-                        })}
+                        });
+                        }}
                         style={{ flex: 1 }}
                       >
                         INSPECT
@@ -811,7 +822,10 @@ export default function GeoMap({
                     <div style={{ display: "flex", gap: "6px", marginTop: "8px" }}>
                       <button
                         className="popup-action"
-                        onClick={() => selectIncident(fire)}
+                        onClick={() => {
+                          window.dispatchEvent(new CustomEvent("agnivision-inspect-incident"));
+                          selectIncident(fire);
+                        }}
                         style={{ flex: 1 }}
                       >
                         INSPECT

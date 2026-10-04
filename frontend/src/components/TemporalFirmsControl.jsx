@@ -188,7 +188,7 @@ export default function TemporalFirmsControl({
   return (
     <section className="control-panel temporal-firms-panel" aria-label="FIRMS Temporal Hotspot Controls">
       <div className="panel-heading">
-        <span>FIRMS HOTSPOTS</span>
+        <span>OBSERVATION WINDOW</span>
         <span
           className="panel-status"
           style={{
@@ -302,10 +302,10 @@ export default function TemporalFirmsControl({
           <div className="firms-count-display">
             <div className="firms-count-row">
               <strong className="firms-count-number">{total.toLocaleString()}</strong>
-              <span className="firms-count-label">observations</span>
+              <span className="firms-count-label">OBSERVATIONS</span>
             </div>
             <div className="firms-date-badge">
-              📅 {playbackDate || startDate} (Playback)
+              Active: {playbackDate || startDate}
             </div>
             {startDate !== endDate && (
               <div className="firms-range-subbadge">
@@ -322,12 +322,12 @@ export default function TemporalFirmsControl({
         return (
           <div
             className="firms-sync-bar"
-            aria-label="NASA FIRMS near-real-time monitoring"
+            aria-label="LIVE FIRMS STATUS"
             title="NASA FIRMS near-real-time monitoring"
           >
             <div className="firms-sync-header">
-              <span className="firms-sync-title" title="NASA FIRMS near-real-time monitoring">
-                NASA FIRMS NRT
+              <span className="firms-sync-title" title="Live NASA FIRMS status">
+                LIVE FIRMS STATUS
               </span>
               <span
                 className="firms-sync-badge"
