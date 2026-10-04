@@ -112,87 +112,6 @@ def _ensure_events_cache():
 _ensure_events_cache_only = _ensure_events_cache
 
 
-def sync_fresh_firms_events(batch_size: int = 2000) -> int:
-    """
-    BUG-01 Scalable Pipeline: Evaluates fresh unassociated NASA FIRMS satellite observations
-    (WHERE event_id IS NULL) from SQLite firms_db, associates them with existing persistent
-    events or creates new persistent EVT-XXXXXX events, updates event_id directly in firms_db,
-    persists them to disk and refreshes the in-memory lookup.
-    """
-    global HOTSPOT_EVENT_LOOKUP
-    _ensure_events_cache()
-    with EVENTS_CACHE_LOCK:
-        india_events = INDIA_EVENTS_CACHE.get("events")
-        if not india_events:
-            return 0
-        try:
-            # Scalable Pipeline: query records requiring association (WHERE event_id IS NULL)
-            # and process them in bounded batches until all unassociated records are associated
-            eff_batch_size = max(100, int(batch_size))
-            total_new_events = 0
-            total_id_updates = 0
-            any_updated = False
-
-            while True:
-                db_hotspots = firms_db.query_unassociated_hotspots(limit=eff_batch_size, enrich_geo=False)
-                if not db_hotspots:
-                    break
-
-                existing_fires = INDIA_EVENTS_CACHE.get("fires") or []
-                updated_events, updated_fires, new_cnt = associate_fresh_firms_hotspots(
-                    hotspot_records=db_hotspots,
-                    existing_events=india_events,
-                    existing_fires=existing_fires
-                )
-
-                # Persist newly minted or linked event_ids back into SQLite database
-                hash_to_eid = {
-                    f.get("raw_hash"): f.get("event_id")
-                    for f in updated_fires
-                    if f.get("raw_hash") and f.get("event_id")
-                }
-                id_updates = []
-                for h in db_hotspots:
-                    eid = h.get("event_id") or hash_to_eid.get(h.get("raw_hash"))
-                    hid = h.get("id")
-                    if eid and hid:
-                        id_updates.append((eid, hid))
-                if id_updates:
-                    firms_db.update_hotspot_event_ids(id_updates)
-                    total_id_updates += len(id_updates)
-
-                total_new_events += new_cnt
-                if new_cnt > 0 or len(updated_fires) > len(existing_fires):
-                    any_updated = True
-                    india_events = updated_events
-                    INDIA_EVENTS_CACHE["events"] = updated_events
-                    INDIA_EVENTS_CACHE["fires"] = updated_fires
-
-                # If batch size returned fewer records than requested or no IDs were updated, break to avoid looping
-                if len(db_hotspots) < eff_batch_size or not id_updates:
-                    break
-
-            if any_updated or total_id_updates > 0:
-                final_fires = INDIA_EVENTS_CACHE.get("fires") or []
-                final_events = INDIA_EVENTS_CACHE.get("events") or []
-                india_firms_manager.save_india_events(final_events, total_observations=len(final_fires))
-                india_firms_manager.save_india_observations(final_fires)
-                with HOTSPOT_EVENT_LOOKUP_LOCK:
-                    HOTSPOT_EVENT_LOOKUP = None
-                logger.info(
-                    f"[EVENT_ENGINE] Fresh FIRMS association pipeline complete: "
-                    f"{total_new_events} new persistent events created, {len(final_events)} total persistent events, "
-                    f"{len(final_fires)} total clustered observations, {total_id_updates} db records assigned event_id."
-                )
-            return total_new_events
-        except Exception as e:
-            logger.warning(f"[EVENT_ENGINE] Error in sync_fresh_firms_events: {e}")
-            return 0
-
-
-# Connect automatic sync scheduler post-sync hook to the event association pipeline
-firms_sync_scheduler.post_sync_hook = sync_fresh_firms_events
-
 HOTSPOT_EVENT_LOOKUP = None
 HOTSPOT_EVENT_LOOKUP_LOCK = threading.RLock()
 
@@ -285,6 +204,103 @@ def _get_hotspot_event_lookup():
 
         HOTSPOT_EVENT_LOOKUP = lookup
         return HOTSPOT_EVENT_LOOKUP
+
+
+def sync_fresh_firms_events(batch_size: int = 2000) -> int:
+    """
+    BUG-01 Scalable Pipeline: Evaluates fresh unassociated NASA FIRMS satellite observations
+    (WHERE event_id IS NULL) from SQLite firms_db, associates them with existing persistent
+    events or creates new persistent EVT-XXXXXX events, updates event_id directly in firms_db,
+    persists them to disk and refreshes the in-memory lookup.
+    """
+    global HOTSPOT_EVENT_LOOKUP
+    _ensure_events_cache()
+    with EVENTS_CACHE_LOCK:
+        india_events = INDIA_EVENTS_CACHE.get("events")
+        if not india_events:
+            return 0
+        try:
+            # Scalable Pipeline: query records requiring association (WHERE event_id IS NULL)
+            # and process them in bounded batches until all unassociated records are associated
+            eff_batch_size = max(100, int(batch_size))
+            total_new_events = 0
+            total_id_updates = 0
+            any_updated = False
+
+            while True:
+                db_hotspots = firms_db.query_unassociated_hotspots(limit=eff_batch_size, enrich_geo=False)
+                if not db_hotspots:
+                    break
+
+                existing_fires = INDIA_EVENTS_CACHE.get("fires") or []
+                updated_events, updated_fires, new_cnt = associate_fresh_firms_hotspots(
+                    hotspot_records=db_hotspots,
+                    existing_events=india_events,
+                    existing_fires=existing_fires
+                )
+
+                # Persist newly minted, linked, or baseline synchronized event_ids back into SQLite database
+                lookup = _get_hotspot_event_lookup()
+                hash_to_eid = {
+                    f.get("raw_hash"): f.get("event_id")
+                    for f in updated_fires
+                    if f.get("raw_hash") and f.get("event_id")
+                }
+                id_updates = []
+                for h in db_hotspots:
+                    d = h.get("acq_date")
+                    t = str(h.get("acq_time") or "").strip().zfill(4)
+                    try:
+                        lat = round(float(h.get("latitude")), 4)
+                        lon = round(float(h.get("longitude")), 4)
+                    except (ValueError, TypeError):
+                        lat, lon = None, None
+
+                    base_match = (lookup.get((d, t, lat, lon)) or lookup.get((d, lat, lon))) if (lat is not None and lon is not None) else None
+                    if base_match and base_match.get("event_id"):
+                        eid = base_match.get("event_id")
+                    else:
+                        eid = h.get("event_id") or hash_to_eid.get(h.get("raw_hash"))
+
+                    hid = h.get("id")
+                    if eid and hid:
+                        id_updates.append((eid, hid))
+
+                if id_updates:
+                    firms_db.update_hotspot_event_ids(id_updates)
+                    total_id_updates += len(id_updates)
+
+                total_new_events += new_cnt
+                if new_cnt > 0 or len(updated_fires) > len(existing_fires):
+                    any_updated = True
+                    india_events = updated_events
+                    INDIA_EVENTS_CACHE["events"] = updated_events
+                    INDIA_EVENTS_CACHE["fires"] = updated_fires
+
+                # If batch size returned fewer records than requested or no IDs were updated, break to avoid looping
+                if len(db_hotspots) < eff_batch_size or not id_updates:
+                    break
+
+            if any_updated or total_id_updates > 0:
+                final_fires = INDIA_EVENTS_CACHE.get("fires") or []
+                final_events = INDIA_EVENTS_CACHE.get("events") or []
+                india_firms_manager.save_india_events(final_events, total_observations=len(final_fires))
+                india_firms_manager.save_india_observations(final_fires)
+                with HOTSPOT_EVENT_LOOKUP_LOCK:
+                    HOTSPOT_EVENT_LOOKUP = None
+                logger.info(
+                    f"[EVENT_ENGINE] Fresh FIRMS association pipeline complete: "
+                    f"{total_new_events} new persistent events created, {len(final_events)} total persistent events, "
+                    f"{len(final_fires)} total clustered observations, {total_id_updates} db records assigned event_id."
+                )
+            return total_new_events
+        except Exception as e:
+            logger.warning(f"[EVENT_ENGINE] Error in sync_fresh_firms_events: {e}")
+            return 0
+
+
+# Connect automatic sync scheduler post-sync hook to the event association pipeline
+firms_sync_scheduler.post_sync_hook = sync_fresh_firms_events
 
 
 def find_event(clean_id: str, mode: Optional[str] = None) -> Optional[dict]:
