@@ -35,6 +35,15 @@ function riskClass(level) {
   }
 }
 
+function confidenceLabel(val) {
+  if (val === null || val === undefined || val === "") return "—";
+  const s = String(val).trim().toLowerCase();
+  if (s === "l" || s === "low") return "Low";
+  if (s === "n" || s === "nominal") return "Nominal";
+  if (s === "h" || s === "high") return "High";
+  return String(val);
+}
+
 export default function ThermalEventTable({
   fires = [],
   onSelectObservation,
@@ -50,21 +59,23 @@ export default function ThermalEventTable({
   const availableStates = useMemo(() => {
     const s = new Set();
     for (const f of fires) {
-      const st = f?.geographic_validation?.state;
-      if (st && st !== "Not applicable") s.add(st);
+      const st = f?.geographic_validation?.state || f?.state;
+      if (st && st !== "Not applicable" && st !== "Unassigned") s.add(st);
     }
     return Array.from(s).sort();
   }, [fires]);
 
   const filteredFires = useMemo(() => {
     return fires.filter((f) => {
-      if (filterState !== "ALL" && f?.geographic_validation?.state !== filterState) {
+      const st = f?.geographic_validation?.state || f?.state;
+      if (filterState !== "ALL" && st !== filterState) {
         return false;
       }
       if (filterRisk !== "ALL" && f?.risk_level !== filterRisk) {
         return false;
       }
-      if (filterDomain !== "ALL" && f?.geographic_validation?.domain !== filterDomain) {
+      const dom = f?.geographic_validation?.domain || f?.domain;
+      if (filterDomain !== "ALL" && dom !== filterDomain) {
         return false;
       }
       return true;
@@ -185,12 +196,12 @@ export default function ThermalEventTable({
                     </td>
                     <td>
                       <span className="state-cell">
-                        {geo?.state || "Unassigned"}
+                        {geo?.state || fire?.state || "Unassigned"}
                       </span>
                     </td>
                     <td>
-                      <span className={`domain-chip chip-${geo?.domain || "UNKNOWN"}`}>
-                        {geo?.domain || "UNKNOWN"}
+                      <span className={`domain-chip chip-${geo?.domain || fire?.domain || "UNKNOWN"}`}>
+                        {geo?.domain || fire?.domain || "UNKNOWN"}
                       </span>
                     </td>
                     <td>
@@ -202,7 +213,7 @@ export default function ThermalEventTable({
                     </td>
                     <td>
                       <span className="conf-cell">
-                        {fire?.confidence_label || fire?.confidence || "—"}
+                        {confidenceLabel(fire?.confidence_label || fire?.confidence)}
                       </span>
                     </td>
                     <td>
@@ -210,7 +221,7 @@ export default function ThermalEventTable({
                         className={`risk-badge-cell ${riskClass(level)}`}
                         style={{ color: riskColor(level) }}
                       >
-                        {level} ({fire?.risk_score ?? 0})
+                        {level}{fire?.risk_score !== undefined && fire?.risk_score !== null ? ` (${fire.risk_score})` : ""}
                       </span>
                     </td>
                     <td>

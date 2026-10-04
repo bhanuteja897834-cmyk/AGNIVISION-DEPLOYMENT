@@ -72,6 +72,7 @@ export default function EmbeddedMapOverview({
           minZoom={3}
           maxZoom={11}
           scrollWheelZoom={false}
+          preferCanvas={true}
           className="dashboard-leaflet-map"
         >
           <TileLayer
@@ -124,7 +125,7 @@ export default function EmbeddedMapOverview({
                     </div>
                     <div className="popup-data-row">
                       <span>State:</span>
-                      <strong>{fire?.geographic_validation?.state || "N/A"}</strong>
+                      <strong>{fire?.geographic_validation?.state || fire?.state || "Unassigned"}</strong>
                     </div>
                     <div className="popup-data-row">
                       <span>FRP:</span>

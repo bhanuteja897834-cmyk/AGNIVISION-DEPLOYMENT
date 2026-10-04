@@ -73,20 +73,24 @@ class FIRMSDatabase:
                 );
             """)
 
-            # Ensure state and domain columns exist for administrative attribution
+            # Ensure state, domain, and event_id columns exist for attribution and clustering
             cursor.execute("PRAGMA table_info(firms_hotspots);")
             col_names = [col[1] for col in cursor.fetchall()]
             if "state" not in col_names:
                 cursor.execute("ALTER TABLE firms_hotspots ADD COLUMN state TEXT;")
             if "domain" not in col_names:
                 cursor.execute("ALTER TABLE firms_hotspots ADD COLUMN domain TEXT;")
+            if "event_id" not in col_names:
+                cursor.execute("ALTER TABLE firms_hotspots ADD COLUMN event_id TEXT;")
 
             # Temporal indices for high-performance range queries
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_firms_acq_date ON firms_hotspots(acq_date);")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_firms_acq_datetime ON firms_hotspots(acquisition_datetime);")
-            # Filter indices for satellite/source and spatial boundaries
+            # Filter indices for satellite/source, spatial boundaries, and state/event_id
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_firms_sat_src ON firms_hotspots(satellite, source);")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_firms_lat_lon ON firms_hotspots(latitude, longitude);")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_firms_state ON firms_hotspots(state);")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_firms_event_id ON firms_hotspots(event_id);")
             # Unique index on raw_hash ensures deterministic deduplication
             cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_firms_raw_hash ON firms_hotspots(raw_hash);")
             conn.commit()
@@ -101,12 +105,13 @@ class FIRMSDatabase:
         if not records:
             return 0, 0
 
-        # Ensure records have state and domain defaults
+        # Ensure records have state, domain, and event_id defaults
         prepared_records = []
         for r in records:
             item = dict(r)
             item.setdefault("state", None)
             item.setdefault("domain", "LAND")
+            item.setdefault("event_id", None)
             prepared_records.append(item)
 
         insert_sql = """
@@ -115,13 +120,13 @@ class FIRMSDatabase:
                 bright_ti4, bright_ti5, scan, track, acq_date, acq_time,
                 acquisition_datetime, confidence, frp, daynight, version,
                 ingested_at, source_request_date, source_dataset,
-                state, domain
+                state, domain, event_id
             ) VALUES (
                 :raw_hash, :source, :satellite, :instrument, :latitude, :longitude,
                 :bright_ti4, :bright_ti5, :scan, :track, :acq_date, :acq_time,
                 :acquisition_datetime, :confidence, :frp, :daynight, :version,
                 :ingested_at, :source_request_date, :source_dataset,
-                :state, :domain
+                :state, :domain, :event_id
             );
         """
 
@@ -144,13 +149,14 @@ class FIRMSDatabase:
         source: Optional[str] = None,
         satellite: Optional[str] = None,
         bbox: Optional[Dict[str, float]] = None,
-        limit: int = 1000,
+        limit: Optional[int] = 1000,
         offset: int = 0,
-        sort_order: str = "ASC"
+        sort_order: str = "ASC",
+        unassociated_only: bool = False
     ) -> Tuple[int, List[Dict[str, Any]]]:
         """
         Queries hotspots within an inclusive date range [start_date, end_date].
-        Supports optional filtering by source, satellite, and spatial bbox.
+        Supports optional filtering by source, satellite, spatial bbox, and unassociated status.
         Returns:
             Tuple[int, List[Dict[str, Any]]]: (total_matching_count, records)
         """
@@ -159,6 +165,9 @@ class FIRMSDatabase:
             "start_date": start_date,
             "end_date": end_date
         }
+
+        if unassociated_only:
+            conditions.append("(event_id IS NULL OR event_id = '')")
 
         if source:
             conditions.append("source = :source")
@@ -182,20 +191,36 @@ class FIRMSDatabase:
         order_dir = "DESC" if str(sort_order).upper() == "DESC" else "ASC"
 
         count_sql = f"SELECT COUNT(*) FROM firms_hotspots WHERE {where_clause};"
+        
+        limit_clause = ""
+        if limit is not None and int(limit) > 0:
+            limit_clause = "LIMIT :limit OFFSET :offset"
+            params["limit"] = int(limit)
+            params["offset"] = max(0, int(offset))
+
         query_sql = f"""
             SELECT id, raw_hash, source, satellite, instrument, latitude, longitude,
                    bright_ti4, bright_ti5, scan, track, acq_date, acq_time,
                    acquisition_datetime, confidence, frp, daynight, version,
                    ingested_at, source_request_date, source_dataset,
-                   state, domain
+                   state, domain, event_id
             FROM firms_hotspots
             WHERE {where_clause}
             ORDER BY acq_date {order_dir}, acq_time {order_dir}, id {order_dir}
-            LIMIT :limit OFFSET :offset;
+            {limit_clause};
         """
 
-        params["limit"] = max(1, min(int(limit), 10000))
-        params["offset"] = max(0, int(offset))
+        # Lazy import of geographic validation for live enrichment if needed
+        validate_geo = None
+        try:
+            from geo_validation import validate_geographic_domain
+            validate_geo = validate_geographic_domain
+        except ImportError:
+            try:
+                from backend.geo_validation import validate_geographic_domain
+                validate_geo = validate_geographic_domain
+            except ImportError:
+                pass
 
         with self.get_connection() as conn:
             cursor = conn.cursor()
@@ -218,7 +243,7 @@ class FIRMSDatabase:
                 geo_val = None
                 if cache_key and cache_key in geo_batch_cache:
                     geo_val = dict(geo_batch_cache[cache_key])
-                elif d.get("domain") or d.get("state"):
+                elif d.get("state"):
                     geo_val = {
                         "domain": d.get("domain") or "LAND",
                         "state": d.get("state"),
@@ -229,10 +254,33 @@ class FIRMSDatabase:
                     }
                     if cache_key:
                         geo_batch_cache[cache_key] = geo_val
+                elif validate_geo and lat is not None and lon is not None:
+                    # Dynamically resolve state if unassigned in database
+                    try:
+                        resolved = validate_geo(float(lat), float(lon))
+                        geo_val = {
+                            "domain": resolved.get("domain") or d.get("domain") or "LAND",
+                            "state": resolved.get("state"),
+                            "district": resolved.get("district"),
+                            "city": resolved.get("city"),
+                            "status": resolved.get("status") or "validated",
+                            "source": resolved.get("source") or "Natural Earth Admin-1 / NOAA GLOBE"
+                        }
+                    except Exception:
+                        geo_val = {
+                            "domain": d.get("domain") or "LAND",
+                            "state": None,
+                            "district": None,
+                            "city": None,
+                            "status": "validated",
+                            "source": "Natural Earth Admin-1 / NOAA GLOBE"
+                        }
+                    if cache_key:
+                        geo_batch_cache[cache_key] = geo_val
                 else:
                     geo_val = {
-                        "domain": "LAND",
-                        "state": None,
+                        "domain": d.get("domain") or "LAND",
+                        "state": d.get("state"),
                         "district": None,
                         "city": None,
                         "status": "validated",
@@ -253,6 +301,47 @@ class FIRMSDatabase:
 
                 records.append(d)
             return total_matching, records
+
+    def update_hotspot_event_ids(self, updates: List[Tuple[str, Any]]) -> int:
+        """
+        Batch updates event_id for hotspots.
+        updates: list of (event_id, hotspot_id) tuples.
+        """
+        if not updates:
+            return 0
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.executemany(
+                "UPDATE firms_hotspots SET event_id = ? WHERE id = ?;",
+                updates
+            )
+            return cursor.rowcount
+
+    def update_hotspot_states(self, updates: List[Tuple[Optional[str], Optional[str], Any]]) -> int:
+        """
+        Batch updates state and domain for hotspots.
+        updates: list of (state, domain, hotspot_id) tuples.
+        """
+        if not updates:
+            return 0
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.executemany(
+                "UPDATE firms_hotspots SET state = ?, domain = ? WHERE id = ?;",
+                updates
+            )
+            return cursor.rowcount
+
+    def query_unassociated_hotspots(self, limit: int = 5000, offset: int = 0) -> List[Dict[str, Any]]:
+        """Queries hotspots where event_id is NULL or empty and returns list of records."""
+        _, records = self.query_hotspots(
+            start_date="2020-01-01",
+            end_date="2035-01-01",
+            limit=limit,
+            offset=offset,
+            unassociated_only=True
+        )
+        return records
 
     def get_stats(self) -> Dict[str, Any]:
         """Returns overview statistics of stored FIRMS observations."""
@@ -328,3 +417,53 @@ class FIRMSDatabase:
         except Exception as e:
             logger.warning(f"[FIRMS_DB] Failed to auto-seed from cache: {e}")
         return 0
+
+    def get_unassigned_state_count(self) -> int:
+        """Returns the number of hotspot records where state is NULL or empty."""
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM firms_hotspots WHERE state IS NULL OR state = '' OR state = 'Unassigned';"
+            ).fetchone()
+            return row[0] if row else 0
+
+    def backfill_states_with_geo_validation(self, batch_size: int = 2000) -> int:
+        """
+        Backfills state and domain for records where state is currently NULL or empty,
+        using the authoritative validate_geographic_domain GIS boundary resolver.
+        """
+        from geo_validation import validate_geographic_domain
+        total_updated = 0
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            rows = cursor.execute("""
+                SELECT id, latitude, longitude
+                FROM firms_hotspots
+                WHERE state IS NULL OR state = '' OR state = 'Unassigned';
+            """).fetchall()
+
+            if not rows:
+                return 0
+
+            updates = []
+            for r in rows:
+                r_id = r["id"]
+                lat = r["latitude"]
+                lon = r["longitude"]
+                geo = validate_geographic_domain(lat, lon)
+                state = geo.get("state") if geo else None
+                domain = geo.get("domain") if geo else None
+                if state:
+                    updates.append((state, domain, r_id))
+
+            for chunk_idx in range(0, len(updates), batch_size):
+                chunk = updates[chunk_idx:chunk_idx + batch_size]
+                cursor.executemany("""
+                    UPDATE firms_hotspots
+                    SET state = ?, domain = COALESCE(?, domain)
+                    WHERE id = ?;
+                """, chunk)
+                total_updated += len(chunk)
+
+        logger.info(f"[FIRMS_DB] Backfilled state for {total_updated} hotspot records.")
+        return total_updated
+

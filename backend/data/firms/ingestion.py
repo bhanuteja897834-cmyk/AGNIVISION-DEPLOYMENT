@@ -18,6 +18,7 @@ from .client import (
 )
 from .normalizer import normalize_firms_record
 from .models import FIRMSDatabase
+from geo_validation import validate_geographic_domain
 
 logger = logging.getLogger("agnivision.firms.ingestion")
 
@@ -113,6 +114,12 @@ class FIRMSIngestionService:
                         total_rejected += 1
                         rejection_breakdown[reject_reason] = rejection_breakdown.get(reject_reason, 0) + 1
                     elif normalized:
+                        # Geographic attribution: assign administrative state and domain
+                        geo_res = validate_geographic_domain(normalized.get("latitude", 0), normalized.get("longitude", 0))
+                        if geo_res and geo_res.get("state"):
+                            normalized["state"] = geo_res.get("state")
+                        if geo_res and geo_res.get("domain"):
+                            normalized["domain"] = geo_res.get("domain")
                         valid_batch.append(normalized)
 
                 total_normalized += len(valid_batch)

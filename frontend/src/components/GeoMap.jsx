@@ -347,6 +347,7 @@ export default function GeoMap({
         zoom={5}
         minZoom={4}
         zoomControl={true}
+        preferCanvas={true}
         className="map"
       >
         <MapViewport selectedFire={selectedFire} />
@@ -620,7 +621,12 @@ export default function GeoMap({
 
                     <div className="popup-data-row">
                       <span>Confidence</span>
-                      <strong>{hotspot?.confidence || "nominal"}</strong>
+                      <strong>
+                        {hotspot?.confidence === "h" || hotspot?.confidence === "high" ? "High" :
+                         hotspot?.confidence === "n" || hotspot?.confidence === "nominal" ? "Nominal" :
+                         hotspot?.confidence === "l" || hotspot?.confidence === "low" ? "Low" :
+                         hotspot?.confidence || "Nominal"}
+                      </strong>
                     </div>
 
                     <div className="popup-data-row">

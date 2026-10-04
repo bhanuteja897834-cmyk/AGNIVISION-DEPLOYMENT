@@ -507,7 +507,7 @@ export default function EventGrowth({ fires = [] }) {
               letterSpacing="0.8"
               fill="#94a3b8"
             >
-              NUMBER OF EVENTS
+              ACQUISITION DATE (UTC)
             </text>
           </svg>
 

@@ -178,7 +178,8 @@ export default function IncidentInspectionDrawer({
 
     let isMounted = true;
     const controller = new AbortController();
-    fetch(`/geo-validate?lat=${plat}&lon=${plon}&resolve_detailed=true`, { signal: controller.signal })
+    const apiBase = (typeof import.meta !== "undefined" && import.meta.env?.VITE_API_BASE) || "";
+    fetch(`${apiBase}/geo-validate?lat=${plat}&lon=${plon}&resolve_detailed=true`, { signal: controller.signal })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (isMounted && data && (data.state || data.district || data.city)) {

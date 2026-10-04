@@ -276,7 +276,17 @@ function AppMain() {
       try {
         const sp = new URLSearchParams(window.location.search);
         const urlId = sp.get("event_id") || sp.get("eventId");
-        const tab = sp.get("tab") || (window.location.pathname.includes("history") ? "temporal" : null);
+        let tab = sp.get("tab");
+        const path = window.location.pathname.toLowerCase();
+
+        if (!tab) {
+          if (path.includes("verification")) tab = "verification";
+          else if (path.includes("map")) tab = "map";
+          else if (path.includes("temporal") || path.includes("history")) tab = "temporal";
+          else if (path.includes("evaluation")) tab = "evaluation";
+          else if (path.includes("dashboard")) tab = "dashboard";
+        }
+
         if (urlId) {
           setTemporalEventId(urlId.toUpperCase());
         }

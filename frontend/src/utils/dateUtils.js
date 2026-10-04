@@ -39,7 +39,8 @@ export function getToday(refDate = null) {
     }
   }
   const now = new Date();
-  return new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  // Using UTC calendar components ensures alignment with NASA FIRMS UTC observation dates
+  return new Date(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
 }
 
 export function subtractDays(baseDate, days) {

@@ -107,23 +107,55 @@ export default function CategorySummaryStrip({
     <div className="category-summary-strip">
       <div className="category-strip-header">
         <span className="strip-title">CATEGORY &amp; DOMAIN BREAKDOWN</span>
-        <span className="strip-sub">Derived strictly from human verification &amp; geographic validation</span>
+        <span className="strip-sub">Segregated into Current Window Spatial Domains vs Historical Analyst Ground Truth</span>
       </div>
-      <div className="category-strip-grid">
-        {counts.map((item) => (
-          <div key={item.id} className="category-chip">
-            <span className="chip-icon" style={{ borderColor: item.color }}>
-              {item.icon}
-            </span>
-            <div className="chip-info">
-              <span className="chip-count" style={{ color: item.color }}>
-                {item.count}
-              </span>
-              <span className="chip-label">{item.label}</span>
-              <span className="chip-provenance">{item.provenance}</span>
-            </div>
+
+      <div style={{ display: "flex", flexDirection: "column", gap: "12px", marginTop: "12px" }}>
+        {/* Current Window Geographic Domain Breakdown */}
+        <div>
+          <div style={{ fontSize: "11px", fontWeight: "700", color: "#64748b", textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: "8px" }}>
+            Observation Domain (Current Window — {fires.length} observations)
           </div>
-        ))}
+          <div className="category-strip-grid">
+            {counts.filter(i => ["marine", "inland-water", "land"].includes(i.id)).map((item) => (
+              <div key={item.id} className="category-chip">
+                <span className="chip-icon" style={{ borderColor: item.color }}>
+                  {item.icon}
+                </span>
+                <div className="chip-info">
+                  <span className="chip-count" style={{ color: item.color }}>
+                    {item.count}
+                  </span>
+                  <span className="chip-label">{item.label}</span>
+                  <span className="chip-provenance">{item.provenance}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Historical Human Ground Truth Breakdown */}
+        <div>
+          <div style={{ fontSize: "11px", fontWeight: "700", color: "#64748b", textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: "8px" }}>
+            Historical Ground Truth (Verified Analyst Records — {verifiedEvents.length} events)
+          </div>
+          <div className="category-strip-grid">
+            {counts.filter(i => !["marine", "inland-water", "land"].includes(i.id)).map((item) => (
+              <div key={item.id} className="category-chip">
+                <span className="chip-icon" style={{ borderColor: item.color }}>
+                  {item.icon}
+                </span>
+                <div className="chip-info">
+                  <span className="chip-count" style={{ color: item.color }}>
+                    {item.count}
+                  </span>
+                  <span className="chip-label">{item.label}</span>
+                  <span className="chip-provenance">{item.provenance}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
       </div>
     </div>
   );

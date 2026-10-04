@@ -415,9 +415,9 @@ export default function Dashboard({
               badgeType="live"
             />
             <MetricCard
-              title="Persistent Events"
+              title="Spatial Clusters"
               value={metrics.totalEvents}
-              subtext="Spatial clusters"
+              subtext="Aggregated hotspot clusters"
               icon="🛰"
               badge="CLUSTERS"
               badgeType="info"
@@ -445,7 +445,7 @@ export default function Dashboard({
             <MetricCard
               title="Verified Events"
               value={metrics.verifiedTotal}
-              subtext="Analyst reviews"
+              subtext="Historical ground truth"
               icon="✓"
               badge={`${metrics.confirmedCount} Confirmed`}
               badgeType="success"

@@ -61,9 +61,10 @@ _FRESH_FIRMS_INITIALIZED = False
 
 def sync_fresh_firms_events() -> int:
     """
-    BUG-005 Pipeline: Evaluates fresh unassociated NASA FIRMS satellite observations
-    from SQLite firms_db, associates them with existing persistent events or creates
-    new persistent EVT-XXXXXX events, persists them to disk and refreshes the in-memory lookup.
+    BUG-01 Scalable Pipeline: Evaluates fresh unassociated NASA FIRMS satellite observations
+    (WHERE event_id IS NULL) from SQLite firms_db, associates them with existing persistent
+    events or creates new persistent EVT-XXXXXX events, updates event_id directly in firms_db,
+    persists them to disk and refreshes the in-memory lookup.
     """
     global HOTSPOT_EVENT_LOOKUP
     with EVENTS_CACHE_LOCK:
@@ -71,11 +72,8 @@ def sync_fresh_firms_events() -> int:
         if not india_events:
             return 0
         try:
-            total_in_db, db_hotspots = firms_db.query_hotspots(
-                start_date="2020-01-01",
-                end_date="2035-01-01",
-                limit=50000
-            )
+            # Scale fix: Query specifically records requiring association instead of a hardcoded clamp
+            db_hotspots = firms_db.query_unassociated_hotspots(limit=10000)
             if not db_hotspots:
                 return 0
 
@@ -85,6 +83,17 @@ def sync_fresh_firms_events() -> int:
                 existing_events=india_events,
                 existing_fires=existing_fires
             )
+
+            # Persist newly minted or linked event_ids back into SQLite database
+            id_updates = []
+            for h in db_hotspots:
+                eid = h.get("event_id")
+                hid = h.get("id")
+                if eid and hid:
+                    id_updates.append((eid, hid))
+            if id_updates:
+                firms_db.update_hotspot_event_ids(id_updates)
+
             if new_cnt > 0 or len(updated_fires) > len(existing_fires):
                 INDIA_EVENTS_CACHE["events"] = updated_events
                 INDIA_EVENTS_CACHE["fires"] = updated_fires
@@ -95,7 +104,7 @@ def sync_fresh_firms_events() -> int:
                 logger.info(
                     f"[EVENT_ENGINE] Fresh FIRMS association pipeline complete: "
                     f"{new_cnt} new persistent events created, {len(updated_events)} total persistent events, "
-                    f"{len(updated_fires)} total clustered observations."
+                    f"{len(updated_fires)} total clustered observations, {len(id_updates)} db records assigned event_id."
                 )
             return new_cnt
         except Exception as e:
@@ -355,6 +364,30 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.on_event("startup")
+def startup_backfill_and_sync():
+    """
+    On startup, backfill any unassigned states for FIRMS observations in SQLite
+    using validate_geographic_domain, and ensure fresh observations are associated into events.
+    """
+    def _run_startup_tasks():
+        try:
+            # 1. Backfill missing states in SQLite database
+            unassigned_count = firms_db.get_unassigned_state_count()
+            if unassigned_count > 0:
+                logger.info(f"[STARTUP] Found {unassigned_count} FIRMS records with missing state. Starting backfill...")
+                fixed = firms_db.backfill_states_with_geo_validation(batch_size=1000)
+                logger.info(f"[STARTUP] Geographic state backfill complete: {fixed} records attributed.")
+
+            # 2. Synchronize fresh unassociated FIRMS events
+            _ensure_events_cache()
+        except Exception as err:
+            logger.warning(f"[STARTUP] Background startup task error: {err}")
+
+    # Launch in background thread to avoid blocking server boot
+    threading.Thread(target=_run_startup_tasks, daemon=True).start()
 
 
 # =========================================================
@@ -1266,11 +1299,18 @@ def get_demo_fires():
 # =========================================================
 
 @app.get("/events")
-def get_events(mode: Optional[str] = None):
+def get_events(
+    mode: Optional[str] = None,
+    page: Optional[int] = Query(None, ge=1, description="Page number for pagination (1-indexed)"),
+    page_size: Optional[int] = Query(None, ge=1, le=500, description="Items per page (max 500)"),
+    start_date: Optional[str] = Query(None, description="Filter events with detection >= start_date (YYYY-MM-DD)"),
+    end_date: Optional[str] = Query(None, description="Filter events with detection <= end_date (YYYY-MM-DD)")
+):
     """
     Retrieve persistent thermal events generated from NASA FIRMS observations
     via rule-based spatiotemporal clustering.
-    Supports mode='eastern_india' (147 demo events) or mode='india' (989 events).
+    Supports mode='eastern_india' (147 demo events) or mode='india' (989+ events).
+    Supports optional server-side pagination and temporal date filtering for high performance.
     """
     _ensure_events_cache()
     selected_mode = (mode or "").strip().lower()
@@ -1289,10 +1329,41 @@ def get_events(mode: Optional[str] = None):
                 ev_list = DEMO_EVENTS_CACHE["events"]
                 fi_list = DEMO_EVENTS_CACHE["fires"]
 
+        filtered_events = ev_list
+
+        # Optional date filtering
+        if start_date or end_date:
+            def matches_date(ev):
+                f_date = (ev.get("first_detected") or "")[:10]
+                l_date = (ev.get("last_detected") or "")[:10]
+                if start_date and l_date and l_date < start_date:
+                    return False
+                if end_date and f_date and f_date > end_date:
+                    return False
+                return True
+            filtered_events = [e for e in filtered_events if matches_date(e)]
+
+        total_matching = len(filtered_events)
+
+        # Pagination support
+        if page is not None:
+            p_size = page_size if page_size is not None else 50
+            start_idx = (page - 1) * p_size
+            end_idx = start_idx + p_size
+            paged_events = filtered_events[start_idx:end_idx]
+            return {
+                "count": total_matching,
+                "total_observations": len(fi_list),
+                "page": page,
+                "page_size": p_size,
+                "total_pages": max(1, (total_matching + p_size - 1) // p_size),
+                "events": paged_events
+            }
+
         return {
-            "count": len(ev_list),
+            "count": total_matching,
             "total_observations": len(fi_list),
-            "events": ev_list
+            "events": filtered_events
         }
 
 
