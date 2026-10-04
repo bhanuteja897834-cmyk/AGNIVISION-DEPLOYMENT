@@ -92,9 +92,14 @@ def sync_fresh_firms_events() -> int:
                 )
 
                 # Persist newly minted or linked event_ids back into SQLite database
+                hash_to_eid = {
+                    f.get("raw_hash"): f.get("event_id")
+                    for f in updated_fires
+                    if f.get("raw_hash") and f.get("event_id")
+                }
                 id_updates = []
                 for h in db_hotspots:
-                    eid = h.get("event_id")
+                    eid = h.get("event_id") or hash_to_eid.get(h.get("raw_hash"))
                     hid = h.get("id")
                     if eid and hid:
                         id_updates.append((eid, hid))

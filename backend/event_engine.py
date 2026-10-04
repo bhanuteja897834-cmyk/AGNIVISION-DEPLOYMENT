@@ -565,15 +565,10 @@ def associate_fresh_firms_hotspots(
             lat = round(float(f.get("latitude")), 4)
             lon = round(float(f.get("longitude")), 4)
             known_keys.add((d, t, lat, lon))
-            known_keys.add((d, lat, lon))
         except (ValueError, TypeError):
             pass
-        if f.get("id"):
-            known_keys.add(f"id:{f.get('id')}")
         if f.get("raw_hash"):
             known_keys.add(f"hash:{f.get('raw_hash')}")
-        if f.get("observation_id"):
-            known_keys.add(f"obs:{f.get('observation_id')}")
 
     for ev in existing_events:
         for f in ev.get("observations", []):
@@ -583,28 +578,17 @@ def associate_fresh_firms_hotspots(
                 lat = round(float(f.get("latitude")), 4)
                 lon = round(float(f.get("longitude")), 4)
                 known_keys.add((d, t, lat, lon))
-                known_keys.add((d, lat, lon))
             except (ValueError, TypeError):
                 pass
-            if f.get("id"):
-                known_keys.add(f"id:{f.get('id')}")
             if f.get("raw_hash"):
                 known_keys.add(f"hash:{f.get('raw_hash')}")
-            if f.get("observation_id"):
-                known_keys.add(f"obs:{f.get('observation_id')}")
 
     # 2. Filter truly unassociated fresh observations
     fresh_obs = []
     seen_fresh = set()
     for h in hotspot_records:
-        h_id = h.get("id")
         h_hash = h.get("raw_hash")
-        h_obs = h.get("observation_id")
-        if h_id and f"id:{h_id}" in known_keys:
-            continue
         if h_hash and f"hash:{h_hash}" in known_keys:
-            continue
-        if h_obs and f"obs:{h_obs}" in known_keys:
             continue
 
         d = h.get("acq_date")
@@ -615,12 +599,12 @@ def associate_fresh_firms_hotspots(
         except (ValueError, TypeError):
             continue
 
-        if (d, t, lat, lon) in known_keys or (d, lat, lon) in known_keys:
+        if (d, t, lat, lon) in known_keys:
             continue
         if (d, t, lat, lon) in seen_fresh:
             continue
         seen_fresh.add((d, t, lat, lon))
-        fresh_obs.append(dict(h))
+        fresh_obs.append(h)
 
     if not fresh_obs:
         return existing_events, existing_fires, 0
