@@ -426,43 +426,50 @@ class FIRMSDatabase:
             ).fetchone()
             return row[0] if row else 0
 
-    def backfill_states_with_geo_validation(self, batch_size: int = 2000) -> int:
+    def backfill_states_with_geo_validation(self, batch_size: int = 500) -> int:
         """
         Backfills state and domain for records where state is currently NULL or empty,
         using the authoritative validate_geographic_domain GIS boundary resolver.
+        Queries and updates in bounded chunks of batch_size, yielding CPU to prevent event-loop starvation.
         """
+        import time
         from geo_validation import validate_geographic_domain
         total_updated = 0
-        with self.get_connection() as conn:
-            cursor = conn.cursor()
-            rows = cursor.execute("""
-                SELECT id, latitude, longitude
-                FROM firms_hotspots
-                WHERE state IS NULL OR state = '' OR state = 'Unassigned';
-            """).fetchall()
+        while True:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                rows = cursor.execute("""
+                    SELECT id, latitude, longitude
+                    FROM firms_hotspots
+                    WHERE state IS NULL OR state = ''
+                    LIMIT ?;
+                """, (batch_size,)).fetchall()
 
-            if not rows:
-                return 0
+                if not rows:
+                    break
 
-            updates = []
-            for r in rows:
-                r_id = r["id"]
-                lat = r["latitude"]
-                lon = r["longitude"]
-                geo = validate_geographic_domain(lat, lon)
-                state = geo.get("state") if geo else None
-                domain = geo.get("domain") if geo else None
-                if state:
-                    updates.append((state, domain, r_id))
+                updates = []
+                for r in rows:
+                    r_id = r["id"]
+                    lat = r["latitude"]
+                    lon = r["longitude"]
+                    geo = validate_geographic_domain(lat, lon)
+                    state = geo.get("state") if geo else None
+                    domain = geo.get("domain") if geo else "LAND"
+                    # If offshore or outside boundary, mark state as 'Buffer / International' to prevent re-querying
+                    effective_state = state if state else "Buffer / International"
+                    updates.append((effective_state, domain, r_id))
 
-            for chunk_idx in range(0, len(updates), batch_size):
-                chunk = updates[chunk_idx:chunk_idx + batch_size]
                 cursor.executemany("""
                     UPDATE firms_hotspots
                     SET state = ?, domain = COALESCE(?, domain)
                     WHERE id = ?;
-                """, chunk)
-                total_updated += len(chunk)
+                """, updates)
+                total_updated += len(updates)
+                conn.commit()
+
+            # Yield briefly to ensure HTTP requests / reverse proxy health probes are never starved
+            time.sleep(0.05)
 
         logger.info(f"[FIRMS_DB] Backfilled state for {total_updated} hotspot records.")
         return total_updated

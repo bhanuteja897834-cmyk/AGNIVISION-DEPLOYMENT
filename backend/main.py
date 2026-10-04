@@ -366,28 +366,102 @@ app.add_middleware(
 )
 
 
+@app.get("/health")
+def health_check():
+    """Lightweight health check for reverse proxy probes (Railway/Docker)."""
+    return {"status": "ok", "service": "agnivision-backend", "timestamp": time.time()}
+
+
+_MAINTENANCE_LOCK = threading.Lock()
+_MAINTENANCE_STATUS = {
+    "is_running": False,
+    "last_run_at": None,
+    "state_backfilled": 0,
+    "new_events_associated": 0,
+    "error": None
+}
+
+
+def run_database_maintenance_job(batch_size: int = 500) -> dict:
+    """
+    Safely backfills missing administrative states in controlled batches (500 per batch)
+    yielding between chunks, then evaluates unassociated FIRMS observations into events.
+    Thread-safe and non-blocking to server boot.
+    """
+    global _MAINTENANCE_STATUS
+    if not _MAINTENANCE_LOCK.acquire(blocking=False):
+        return {"status": "busy", "message": "Database maintenance is already in progress"}
+
+    try:
+        _MAINTENANCE_STATUS["is_running"] = True
+        _MAINTENANCE_STATUS["error"] = None
+
+        # 1. State attribution backfill in small controlled batches
+        fixed_states = firms_db.backfill_states_with_geo_validation(batch_size=batch_size)
+        _MAINTENANCE_STATUS["state_backfilled"] = fixed_states
+
+        # 2. Fresh FIRMS event association
+        _ensure_events_cache()
+        new_events = sync_fresh_firms_events()
+        _MAINTENANCE_STATUS["new_events_associated"] = new_events
+        _MAINTENANCE_STATUS["last_run_at"] = time.time()
+
+        logger.info(
+            f"[MAINTENANCE] Job completed successfully: {fixed_states} states attributed, "
+            f"{new_events} new events associated."
+        )
+        return {
+            "status": "success",
+            "state_backfilled": fixed_states,
+            "new_events_associated": new_events,
+            "timestamp": time.time()
+        }
+    except Exception as e:
+        err_msg = str(e)
+        _MAINTENANCE_STATUS["error"] = err_msg
+        logger.warning(f"[MAINTENANCE] Error during maintenance job: {err_msg}")
+        return {"status": "error", "error": err_msg}
+    finally:
+        _MAINTENANCE_STATUS["is_running"] = False
+        _MAINTENANCE_LOCK.release()
+
+
+@app.post("/api/v1/maintenance/backfill")
+def trigger_database_maintenance(payload: Optional[dict] = None):
+    """
+    On-demand maintenance endpoint to trigger bounded, batched state and event backfill
+    without blocking application startup.
+    """
+    p = payload or {}
+    batch_size = int(p.get("batch_size") or 500)
+    threading.Thread(target=run_database_maintenance_job, kwargs={"batch_size": batch_size}, daemon=True).start()
+    return {"status": "started", "message": f"Maintenance job initiated in background with batch_size={batch_size}"}
+
+
+@app.get("/api/v1/maintenance/status")
+def get_maintenance_status():
+    """Returns the current status of background database maintenance."""
+    return {"status": "success", "maintenance": _MAINTENANCE_STATUS}
+
+
 @app.on_event("startup")
 def startup_backfill_and_sync():
     """
-    On startup, backfill any unassigned states for FIRMS observations in SQLite
-    using validate_geographic_domain, and ensure fresh observations are associated into events.
+    Server startup: keeps boot instant so health probes respond immediately.
+    Schedules background maintenance with a 15-second delay after port bind.
     """
-    def _run_startup_tasks():
+    def _delayed_maintenance():
+        # Delay background maintenance by 15s to allow reverse proxy to establish healthy status
+        time.sleep(15)
         try:
-            # 1. Backfill missing states in SQLite database
             unassigned_count = firms_db.get_unassigned_state_count()
             if unassigned_count > 0:
-                logger.info(f"[STARTUP] Found {unassigned_count} FIRMS records with missing state. Starting backfill...")
-                fixed = firms_db.backfill_states_with_geo_validation(batch_size=1000)
-                logger.info(f"[STARTUP] Geographic state backfill complete: {fixed} records attributed.")
-
-            # 2. Synchronize fresh unassociated FIRMS events
-            _ensure_events_cache()
+                logger.info(f"[STARTUP] Delayed backfill initiated for {unassigned_count} unassigned records.")
+                run_database_maintenance_job(batch_size=500)
         except Exception as err:
-            logger.warning(f"[STARTUP] Background startup task error: {err}")
+            logger.warning(f"[STARTUP] Delayed maintenance warning: {err}")
 
-    # Launch in background thread to avoid blocking server boot
-    threading.Thread(target=_run_startup_tasks, daemon=True).start()
+    threading.Thread(target=_delayed_maintenance, daemon=True).start()
 
 
 # =========================================================
