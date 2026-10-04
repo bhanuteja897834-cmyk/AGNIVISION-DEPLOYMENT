@@ -448,20 +448,9 @@ def get_maintenance_status():
 def startup_backfill_and_sync():
     """
     Server startup: keeps boot instant so health probes respond immediately.
-    Schedules background maintenance with a 15-second delay after port bind.
+    Maintenance can be initiated on-demand via POST /api/v1/maintenance/backfill.
     """
-    def _delayed_maintenance():
-        # Delay background maintenance by 15s to allow reverse proxy to establish healthy status
-        time.sleep(15)
-        try:
-            unassigned_count = firms_db.get_unassigned_state_count()
-            if unassigned_count > 0:
-                logger.info(f"[STARTUP] Delayed backfill initiated for {unassigned_count} unassigned records.")
-                run_database_maintenance_job(batch_size=500)
-        except Exception as err:
-            logger.warning(f"[STARTUP] Delayed maintenance warning: {err}")
-
-    threading.Thread(target=_delayed_maintenance, daemon=True).start()
+    logger.info("[STARTUP] Server started successfully. Port bound and ready for health checks.")
 
 
 # =========================================================
