@@ -869,3 +869,106 @@
   }
 }
 
+/* ---------------------------------------------------------
+   PAGINATION TOOLBAR
+--------------------------------------------------------- */
+.verification-pagination-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 14px 18px;
+  background: #f8fafc;
+  border-top: 1px solid #e2e8f0;
+  border-radius: 0 0 8px 8px;
+  font-size: 13px;
+  color: #475569;
+}
+
+[data-theme="dark"] .verification-pagination-bar {
+  background: #0f172a;
+  border-top-color: #1e293b;
+  color: #94a3b8;
+}
+
+.verification-pagination-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.verification-pagination-info strong {
+  color: #0f172a;
+  font-weight: 600;
+}
+
+[data-theme="dark"] .verification-pagination-info strong {
+  color: #f1f5f9;
+}
+
+.verification-pagination-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pagination-btn {
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+[data-theme="dark"] .pagination-btn {
+  background: #1e293b;
+  border-color: #334155;
+  color: #e2e8f0;
+}
+
+.pagination-btn:hover:not(:disabled) {
+  background: #f1f5f9;
+  border-color: #94a3b8;
+  color: #0f172a;
+}
+
+[data-theme="dark"] .pagination-btn:hover:not(:disabled) {
+  background: #334155;
+  border-color: #475569;
+  color: #ffffff;
+}
+
+.pagination-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.pagination-jump-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 8px;
+}
+
+.pagination-jump-input {
+  width: 54px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 12px;
+  text-align: center;
+}
+
+[data-theme="dark"] .pagination-jump-input {
+  background: #1e293b;
+  border-color: #334155;
+  color: #f8fafc;
+}
+

@@ -6,6 +6,7 @@ import {
   Popup,
   useMap
 } from "react-leaflet";
+import { usePaginatedEvents } from "../hooks/usePaginatedEvents";
 import "./TemporalExplorer.css";
 
 const API_BASE = import.meta.env.VITE_API_BASE || "";
@@ -177,8 +178,21 @@ export default function TemporalExplorer({
   onSelectObservation,
   onOpenEvaluation
 }) {
-  const [eventsList, setEventsList] = useState([]);
-  const [loadingEvents, setLoadingEvents] = useState(false);
+  // Server-side pagination hook (50 items per page across all 4,668+ persistent events)
+  const {
+    events: eventsList,
+    page: eventCatalogPage,
+    totalPages: eventCatalogTotalPages,
+    totalEvents: catalogTotalEvents,
+    loading: loadingEvents,
+    goToPage: goToEventCatalogPage,
+    nextPage: nextEventCatalogPage,
+    prevPage: prevEventCatalogPage,
+    hasNext: hasNextEventPage,
+    hasPrev: hasPrevEventPage,
+    jumpToEvent
+  } = usePaginatedEvents({ dataMode, pageSize: 50 });
+
   const [selectedEventId, setSelectedEventId] = useState(() => {
     try {
       const sp = new URLSearchParams(window.location.search);
@@ -223,30 +237,16 @@ export default function TemporalExplorer({
 
   const [mapBaseLayer, setMapBaseLayer] = useState("satellite"); // "standard" | "satellite"
 
-  // 1. Fetch available events for the selector
-  useEffect(() => {
-    let active = true;
-    async function fetchEvents() {
-      try {
-        setLoadingEvents(true);
-        const res = await fetch(`${API_BASE}/events?mode=${dataMode}`);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        if (active && Array.isArray(data.events)) {
-          setEventsList(data.events);
-          setSelectedEventId((prev) => (prev ? prev : (data.events[0]?.event_id || "EVT-000029")));
-        }
-      } catch (err) {
-        console.error("Failed to load events list:", err);
-      } finally {
-        if (active) setLoadingEvents(false);
-      }
-    }
-    fetchEvents();
-    return () => {
-      active = false;
-    };
-  }, [dataMode]);
+  const [jumpInput, setJumpInput] = useState("");
+
+  const handleJumpToEventSubmit = async (e) => {
+    e.preventDefault();
+    if (!jumpInput.trim()) return;
+    const targetId = jumpInput.trim().toUpperCase();
+    await jumpToEvent(targetId);
+    setSelectedEventId(targetId);
+    setJumpInput("");
+  };
 
   // 2. Fetch event history for selectedEventId with AbortController and out-of-order protection
   useEffect(() => {
@@ -565,7 +565,7 @@ export default function TemporalExplorer({
             >
               {!eventsList.some((ev) => ev.event_id === selectedEventId) && (
                 <option key={selectedEventId} value={selectedEventId}>
-                  {selectedEventId} (Selected Event)
+                  {selectedEventId} (Active Selected Event)
                 </option>
               )}
               {eventsList.map((ev) => (
@@ -575,6 +575,44 @@ export default function TemporalExplorer({
               ))}
             </select>
           </label>
+
+          <div className="temporal-page-controls" title={`Catalog Page ${eventCatalogPage} of ${eventCatalogTotalPages} (${catalogTotalEvents.toLocaleString()} total events)`}>
+            <button
+              type="button"
+              className="temporal-page-btn"
+              onClick={prevEventCatalogPage}
+              disabled={!hasPrevEventPage || loadingEvents}
+              title="Previous 50 events"
+            >
+              ‹
+            </button>
+            <span className="temporal-page-indicator">
+              p.{eventCatalogPage}/{eventCatalogTotalPages}
+            </span>
+            <button
+              type="button"
+              className="temporal-page-btn"
+              onClick={nextEventCatalogPage}
+              disabled={!hasNextEventPage || loadingEvents}
+              title="Next 50 events"
+            >
+              ›
+            </button>
+          </div>
+
+          <form onSubmit={handleJumpToEventSubmit} className="temporal-jump-form" style={{ display: "flex", gap: "4px" }}>
+            <input
+              type="text"
+              placeholder="EVT-00XXXX"
+              value={jumpInput}
+              onChange={(e) => setJumpInput(e.target.value)}
+              className="temporal-jump-input"
+              title="Enter Event ID to jump directly"
+            />
+            <button type="submit" className="temporal-page-btn" disabled={!jumpInput.trim() || loadingEvents}>
+              Go
+            </button>
+          </form>
 
           {onOpenEvaluation && (
             <button

@@ -7,6 +7,7 @@ import {
   Rectangle,
   useMap
 } from "react-leaflet";
+import { usePaginatedEvents } from "../hooks/usePaginatedEvents";
 import "./EventEvaluation.css";
 
 const API_BASE = import.meta.env.VITE_API_BASE || "";
@@ -290,8 +291,21 @@ export default function EventEvaluation({
   verifiedEvents = [],
   onRefreshVerified
 }) {
-  const [eventsList, setEventsList] = useState([]);
-  const [loadingEvents, setLoadingEvents] = useState(false);
+  // Server-side pagination hook (50 items per page across all 4,668+ persistent events)
+  const {
+    events: eventsList,
+    page: eventCatalogPage,
+    totalPages: eventCatalogTotalPages,
+    totalEvents: catalogTotalEvents,
+    loading: loadingEvents,
+    goToPage: goToEventCatalogPage,
+    nextPage: nextEventCatalogPage,
+    prevPage: prevEventCatalogPage,
+    hasNext: hasNextEventPage,
+    hasPrev: hasPrevEventPage,
+    jumpToEvent
+  } = usePaginatedEvents({ dataMode, pageSize: 50 });
+
   const [selectedEventId, setSelectedEventId] = useState(initialEventId);
   const prevInitialIdRef = useRef(initialEventId);
 
@@ -336,32 +350,19 @@ export default function EventEvaluation({
   const [showConfirmModal, setShowConfirmModal] = useState(false);
   const [isEditingExisting, setIsEditingExisting] = useState(false);
 
-  // 1. Fetch available persistent events
-  useEffect(() => {
-    let active = true;
-    async function fetchEvents() {
-      try {
-        setLoadingEvents(true);
-        const res = await fetch(`${API_BASE}/events?mode=${dataMode}`);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        if (active && Array.isArray(data.events)) {
-          setEventsList(data.events);
-          if (!selectedEventId && data.events.length > 0) {
-            setSelectedEventId(data.events[0].event_id);
-          }
-        }
-      } catch (err) {
-        console.error("Failed to load events list:", err);
-      } finally {
-        if (active) setLoadingEvents(false);
-      }
+  const [jumpInput, setJumpInput] = useState("");
+
+  const handleJumpToEventSubmit = async (e) => {
+    e.preventDefault();
+    if (!jumpInput.trim()) return;
+    const targetId = jumpInput.trim().toUpperCase();
+    await jumpToEvent(targetId);
+    setSelectedEventId(targetId);
+    if (typeof onSelectEvent === "function") {
+      onSelectEvent(targetId);
     }
-    fetchEvents();
-    return () => {
-      active = false;
-    };
-  }, [dataMode]);
+    setJumpInput("");
+  };
 
   // 2. Fetch event history for selectedEventId
   useEffect(() => {
@@ -953,6 +954,11 @@ export default function EventEvaluation({
               className="event-dropdown"
               disabled={loadingEvents}
             >
+              {!eventsList.some((ev) => ev.event_id === selectedEventId) && (
+                <option key={selectedEventId} value={selectedEventId}>
+                  {selectedEventId} (Active Selected Event)
+                </option>
+              )}
               {eventsList.map((ev) => (
                 <option key={ev.event_id} value={ev.event_id}>
                   {ev.event_id} ({ev.observation_count} obs · {ev.state || "Unassigned"} · {ev.risk_level})
@@ -960,6 +966,44 @@ export default function EventEvaluation({
               ))}
             </select>
           </label>
+
+          <div className="eval-page-controls" title={`Catalog Page ${eventCatalogPage} of ${eventCatalogTotalPages} (${catalogTotalEvents.toLocaleString()} total events)`}>
+            <button
+              type="button"
+              className="eval-page-btn"
+              onClick={prevEventCatalogPage}
+              disabled={!hasPrevEventPage || loadingEvents}
+              title="Previous 50 events"
+            >
+              ‹
+            </button>
+            <span className="eval-page-indicator">
+              p.{eventCatalogPage}/{eventCatalogTotalPages}
+            </span>
+            <button
+              type="button"
+              className="eval-page-btn"
+              onClick={nextEventCatalogPage}
+              disabled={!hasNextEventPage || loadingEvents}
+              title="Next 50 events"
+            >
+              ›
+            </button>
+          </div>
+
+          <form onSubmit={handleJumpToEventSubmit} className="eval-jump-form" style={{ display: "flex", gap: "4px" }}>
+            <input
+              type="text"
+              placeholder="EVT-00XXXX"
+              value={jumpInput}
+              onChange={(e) => setJumpInput(e.target.value)}
+              className="eval-jump-input"
+              title="Enter Event ID to jump directly"
+            />
+            <button type="submit" className="eval-page-btn" disabled={!jumpInput.trim() || loadingEvents}>
+              Go
+            </button>
+          </form>
 
           {onOpenTemporal && (
             <button

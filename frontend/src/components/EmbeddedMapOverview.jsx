@@ -160,7 +160,7 @@ export default function EmbeddedMapOverview({
               <p>NOAA-20 / NOAA-21 VIIRS satellites have not detected active thermal anomalies for this query window.</p>
               {onSelectLatest && (
                 <button type="button" className="dialog-btn" onClick={onSelectLatest}>
-                  View Latest ({latestAvailableDate ? formatDisplayDate(latestAvailableDate) : "Recent"} · {latestAvailableCount || 519} obs) →
+                  View Latest ({latestAvailableDate ? formatDisplayDate(latestAvailableDate) : "Recent"}{latestAvailableCount != null ? ` · ${latestAvailableCount} obs` : ""}) →
                 </button>
               )}
             </div>

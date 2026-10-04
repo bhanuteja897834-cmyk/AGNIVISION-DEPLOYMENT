@@ -29,7 +29,7 @@ export function formatISODate(d) {
   return `${year}-${month}-${day}`;
 }
 
-export function getToday(refDate = null) {
+export function getCalendarToday(refDate = null) {
   if (refDate) {
     if (typeof refDate === "string") {
       const parsed = parseISODate(refDate);
@@ -39,8 +39,12 @@ export function getToday(refDate = null) {
     }
   }
   const now = new Date();
-  // Using UTC calendar components ensures alignment with NASA FIRMS UTC observation dates
-  return new Date(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  // Using user/browser local calendar date ensures TODAY matches the actual current calendar day
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate());
+}
+
+export function getToday(refDate = null) {
+  return getCalendarToday(refDate);
 }
 
 export function subtractDays(baseDate, days) {
@@ -62,7 +66,7 @@ export function addDays(baseDate, days) {
 }
 
 export function calculateDateRange(presetKey, refDate = null) {
-  const end = getToday(refDate);
+  const end = getCalendarToday(refDate);
   let daysAgo = 0;
 
   switch (presetKey) {

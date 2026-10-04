@@ -164,13 +164,23 @@ export async function fetchFIRMSClusters({
   source,
   signal
 }) {
-  if (!startDate || !endDate) {
-    throw new Error("Both startDate and endDate are required (YYYY-MM-DD)");
+  const cleanStart = String(startDate || "").trim();
+  const cleanEnd = String(endDate || "").trim();
+  const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
+
+  if (!cleanStart || !cleanEnd || !dateRegex.test(cleanStart) || !dateRegex.test(cleanEnd) || cleanStart > cleanEnd) {
+    return {
+      status: "empty",
+      start_date: cleanStart,
+      end_date: cleanEnd,
+      total_clusters: 0,
+      clusters: []
+    };
   }
 
   const params = new URLSearchParams({
-    start_date: startDate,
-    end_date: endDate,
+    start_date: cleanStart,
+    end_date: cleanEnd,
     spatial_radius_km: String(spatialRadiusKm),
     min_observations: String(minObservations)
   });

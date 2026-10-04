@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from "react";
 import VerificationSummary from "./VerificationSummary";
+import { usePaginatedEvents } from "../hooks/usePaginatedEvents";
 import "./VerificationView.css";
 
 const API_BASE = import.meta.env.VITE_API_BASE || "";
@@ -23,41 +24,30 @@ export default function VerificationView({
   onOpenTemporal,
   onRefreshVerified
 }) {
-  const [eventsList, setEventsList] = useState([]);
-  const [loadingEvents, setLoadingEvents] = useState(true);
-  const [eventsError, setEventsError] = useState(null);
+  // Server-side pagination hook (50 items per page across all 4,668+ persistent events)
+  const {
+    events: eventsList,
+    page,
+    totalPages,
+    totalEvents: catalogTotalEvents,
+    loading: loadingEvents,
+    error: eventsError,
+    goToPage,
+    nextPage,
+    prevPage,
+    firstPage,
+    lastPage,
+    hasNext,
+    hasPrev
+  } = usePaginatedEvents({ dataMode, pageSize: 50 });
+
+  const [jumpPageInput, setJumpPageInput] = useState("");
 
   // Filters
   const [statusFilter, setStatusFilter] = useState("ALL"); // ALL | UNVERIFIED | VERIFIED
   const [classFilter, setClassFilter] = useState("ALL");
   const [domainFilter, setDomainFilter] = useState("ALL");
   const [searchQuery, setSearchQuery] = useState("");
-
-  // Fetch all persistent thermal events
-  useEffect(() => {
-    let active = true;
-    async function fetchEvents() {
-      try {
-        setLoadingEvents(true);
-        setEventsError(null);
-        const modeParam = dataMode ? `?mode=${dataMode}` : "?mode=india";
-        const res = await fetch(`${API_BASE}/events${modeParam}`);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        if (active && Array.isArray(data?.events)) {
-          setEventsList(data.events);
-        }
-      } catch (err) {
-        if (active) setEventsError(err.message || "Failed to load events");
-      } finally {
-        if (active) setLoadingEvents(false);
-      }
-    }
-    fetchEvents();
-    return () => {
-      active = false;
-    };
-  }, [dataMode]);
 
   // Cache of authoritative rule-based classifications
   const [classifications, setClassifications] = useState({});
@@ -121,11 +111,11 @@ export default function VerificationView({
     });
   }, [eventsList, verifiedEvents, classifications]);
 
-  // KPI Metrics
-  const totalEvents = enrichedEvents.length;
-  const verifiedCount = enrichedEvents.filter((e) => e.isVerified).length;
-  const unverifiedCount = totalEvents - verifiedCount;
-  const coveragePercent = totalEvents > 0 ? ((verifiedCount / totalEvents) * 100).toFixed(1) : "0.0";
+  // KPI Metrics (using catalog total when available)
+  const displayTotalEvents = catalogTotalEvents > 0 ? catalogTotalEvents : enrichedEvents.length;
+  const verifiedCount = Array.isArray(verifiedEvents) ? verifiedEvents.length : 0;
+  const unverifiedCount = Math.max(0, displayTotalEvents - verifiedCount);
+  const coveragePercent = displayTotalEvents > 0 ? ((verifiedCount / displayTotalEvents) * 100).toFixed(1) : "0.0";
 
   // Filtered Events
   const filteredEvents = useMemo(() => {
@@ -157,6 +147,15 @@ export default function VerificationView({
       return true;
     });
   }, [enrichedEvents, statusFilter, classFilter, domainFilter, searchQuery]);
+
+  const handleJumpSubmit = (e) => {
+    e.preventDefault();
+    const p = parseInt(jumpPageInput, 10);
+    if (!isNaN(p) && p >= 1 && p <= totalPages) {
+      goToPage(p);
+      setJumpPageInput("");
+    }
+  };
 
   return (
     <div className="verification-view-container">
@@ -193,8 +192,8 @@ export default function VerificationView({
         <div className="verification-kpi-grid">
           <div className="verification-kpi-card">
             <span className="verification-kpi-label">Persistent Events</span>
-            <strong className="verification-kpi-val">{loadingEvents ? "—" : totalEvents}</strong>
-            <span className="verification-kpi-subtext">Spatial clusters</span>
+            <strong className="verification-kpi-val">{loadingEvents && displayTotalEvents === 0 ? "—" : displayTotalEvents.toLocaleString()}</strong>
+            <span className="verification-kpi-subtext">Spatial clusters catalog</span>
           </div>
 
           <div className="verification-kpi-card verified">
@@ -205,7 +204,7 @@ export default function VerificationView({
 
           <div className="verification-kpi-card pending">
             <span className="verification-kpi-label pending">Pending Review</span>
-            <strong className="verification-kpi-val pending">{unverifiedCount}</strong>
+            <strong className="verification-kpi-val pending">{unverifiedCount.toLocaleString()}</strong>
             <span className="verification-kpi-subtext">Review queue</span>
           </div>
 
@@ -231,8 +230,8 @@ export default function VerificationView({
             {/* Status Filter Tabs */}
             <div className="verification-filter-tabs">
               {[
-                { id: "ALL", label: `All (${totalEvents})` },
-                { id: "UNVERIFIED", label: `Unverified (${unverifiedCount})` },
+                { id: "ALL", label: `All (${displayTotalEvents.toLocaleString()})` },
+                { id: "UNVERIFIED", label: `Unverified (${unverifiedCount.toLocaleString()})` },
                 { id: "VERIFIED", label: `Verified (${verifiedCount})` }
               ].map((tab) => (
                 <button
@@ -282,7 +281,7 @@ export default function VerificationView({
             </select>
 
             <span className="verification-showing-text">
-              Showing {filteredEvents.length} of {totalEvents} events
+              Showing page {page} of {totalPages} ({filteredEvents.length} on page · {displayTotalEvents.toLocaleString()} total)
             </span>
           </div>
 
@@ -403,6 +402,70 @@ export default function VerificationView({
               </table>
             </div>
           )}
+
+          {/* Pagination Toolbar */}
+          <div className="verification-pagination-bar">
+            <div className="verification-pagination-info">
+              <span>Page <strong>{page}</strong> of <strong>{totalPages}</strong></span>
+              <span>·</span>
+              <span>Total <strong>{displayTotalEvents.toLocaleString()}</strong> persistent events</span>
+            </div>
+
+            <div className="verification-pagination-actions">
+              <button
+                type="button"
+                className="pagination-btn"
+                onClick={firstPage}
+                disabled={!hasPrev || loadingEvents}
+                title="First Page"
+              >
+                « First
+              </button>
+              <button
+                type="button"
+                className="pagination-btn"
+                onClick={prevPage}
+                disabled={!hasPrev || loadingEvents}
+                title="Previous 50 Events"
+              >
+                ‹ Prev 50
+              </button>
+              <button
+                type="button"
+                className="pagination-btn"
+                onClick={nextPage}
+                disabled={!hasNext || loadingEvents}
+                title="Next 50 Events"
+              >
+                Next 50 ›
+              </button>
+              <button
+                type="button"
+                className="pagination-btn"
+                onClick={lastPage}
+                disabled={!hasNext || loadingEvents}
+                title="Last Page"
+              >
+                Last »
+              </button>
+
+              <form onSubmit={handleJumpSubmit} className="pagination-jump-form">
+                <span>Go to:</span>
+                <input
+                  type="number"
+                  min="1"
+                  max={totalPages}
+                  value={jumpPageInput}
+                  onChange={(e) => setJumpPageInput(e.target.value)}
+                  placeholder={String(page)}
+                  className="pagination-jump-input"
+                />
+                <button type="submit" className="pagination-btn" disabled={loadingEvents}>
+                  Go
+                </button>
+              </form>
+            </div>
+          </div>
         </section>
 
         {/* 4. VERIFIED ANALYST AUDIT LEDGER */}

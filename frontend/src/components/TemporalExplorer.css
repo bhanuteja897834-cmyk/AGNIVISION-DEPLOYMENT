@@ -96,10 +96,62 @@
   transition: all 0.15s ease;
 }
 
-.event-dropdown:hover,
 .event-dropdown:focus {
   border-color: #38bdf8;
   box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.2);
+}
+
+.temporal-page-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.temporal-page-btn {
+  background: #1e293b;
+  border: 1px solid #334155;
+  color: #94a3b8;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.temporal-page-btn:hover:not(:disabled) {
+  background: #334155;
+  color: #f8fafc;
+  border-color: #38bdf8;
+}
+
+.temporal-page-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.temporal-page-indicator {
+  font-size: 11px;
+  color: #64748b;
+  padding: 0 4px;
+  white-space: nowrap;
+}
+
+.temporal-jump-input {
+  background: #0f172a;
+  border: 1px solid #334155;
+  color: #38bdf8;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-family: monospace;
+  width: 105px;
+  outline: none;
+  transition: border-color 0.15s ease;
+}
+
+.temporal-jump-input:focus {
+  border-color: #38bdf8;
 }
 
 /* 2. SUMMARY METRICS GRID */

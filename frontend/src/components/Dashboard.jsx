@@ -15,6 +15,7 @@ import {
   formatDisplayUtc,
   formatISODate,
   subtractDays,
+  getCalendarToday,
   getToday
 } from "../utils/dateUtils.js";
 
@@ -195,12 +196,17 @@ export default function Dashboard({
   useEffect(() => {
     let cancelled = false;
     async function fetchClusters() {
-      if (!dateRange?.startDate || !dateRange?.endDate) return;
-      if (dateRange.startDate > dateRange.endDate) return;
+      const s = String(dateRange?.startDate || "").trim();
+      const e = String(dateRange?.endDate || "").trim();
+      const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
+      if (!s || !e || !dateRegex.test(s) || !dateRegex.test(e) || s > e) {
+        setClusterCount(0);
+        return;
+      }
       try {
-        const url = `${API_BASE}/api/v1/hotspots/clusters?start_date=${dateRange.startDate}&end_date=${dateRange.endDate}`;
+        const url = `${API_BASE}/api/v1/hotspots/clusters?start_date=${s}&end_date=${e}`;
         const res = await fetch(url);
-        if (!res.ok) throw new Error('Failed to fetch clusters');
+        if (!res.ok) throw new Error(`HTTP ${res.status}: Failed to fetch clusters`);
         const data = await res.json();
         if (!cancelled && data.clusters) {
           setClusterCount(data.clusters.length);
@@ -281,8 +287,8 @@ export default function Dashboard({
     );
   }
 
-  const latestAvailableDate = firmsStats?.stats?.max_date || formatISODate(subtractDays(getToday(), 1));
-  const latestAvailableCount = firmsStats?.stats?.max_date_count || 519;
+  const latestAvailableDate = firmsStats?.stats?.max_date || formatISODate(subtractDays(getCalendarToday(), 1));
+  const latestAvailableCount = firmsStats?.stats?.max_date_count ?? null;
   const lastSyncCompleted = syncStatus?.last_successful_sync_completed_at;
   const nextSyncAt = syncStatus?.next_sync_at;
   const isStale = syncStatus?.is_stale || false;
@@ -313,7 +319,7 @@ export default function Dashboard({
             <span className="nrt-sep">|</span>
             <div className="nrt-info-item">
               <span className="nrt-info-label">LATEST AVAILABLE DATE:</span>
-              <span className="nrt-info-val">{latestAvailableDate} ({latestAvailableCount} obs)</span>
+              <span className="nrt-info-val">{latestAvailableDate} {latestAvailableCount != null ? `(${latestAvailableCount} obs)` : "(Loading...)"}</span>
             </div>
           </div>
 

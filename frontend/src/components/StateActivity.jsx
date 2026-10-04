@@ -2,7 +2,12 @@ import React, { useMemo } from "react";
 
 export default function StateActivity({ fires = [] }) {
   const stateData = useMemo(() => {
-    if (!fires || fires.length === 0) return [];
+    if (!fires || fires.length === 0) {
+      return {
+        states: [],
+        totalClassified: 0
+      };
+    }
 
     const counts = {};
     let validStateTotal = 0;
