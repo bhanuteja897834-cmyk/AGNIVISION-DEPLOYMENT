@@ -3,6 +3,9 @@ FROM python:3.12-slim
 WORKDIR /app
 
 ENV PYTHONPATH=/app/backend
+ENV AGNI_DB_PATH=/app/persistent_data/agnivision.db
+
+RUN mkdir -p /app/persistent_data
 
 COPY backend/requirements.txt ./backend/requirements.txt
 
