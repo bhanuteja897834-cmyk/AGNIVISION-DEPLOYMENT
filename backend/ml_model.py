@@ -103,10 +103,10 @@ MODEL_CANDIDATE_PATHS_V2 = [
 
 # V3 Candidate model paths (6-class true classifier)
 MODEL_CANDIDATE_PATHS_V3 = [
-    os.path.join(BASE_DIR, "data", "models", "Candidate_V3_D_Hierarchical_Bundle.joblib"),
-    os.path.join(BASE_DIR, "data", "ml_training_v3", "models", "Candidate_V3_D_Hierarchical_Bundle.joblib"),
     os.path.join(BASE_DIR, "data", "models", "Candidate_V3_6Classes_28Features.joblib"),
     os.path.join(BASE_DIR, "data", "ml_training_v3", "models", "Candidate_V3_6Classes_28Features.joblib"),
+    os.path.join(BASE_DIR, "data", "models", "Candidate_V3_D_Hierarchical_Bundle.joblib"),
+    os.path.join(BASE_DIR, "data", "ml_training_v3", "models", "Candidate_V3_D_Hierarchical_Bundle.joblib"),
 ]
 
 # 25-feature schema (Legacy V1)
