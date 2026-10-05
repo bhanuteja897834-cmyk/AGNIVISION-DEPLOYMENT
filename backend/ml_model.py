@@ -233,7 +233,7 @@ class MLModelService:
         self._v3_load_error: Optional[str] = None
 
         self._sklearn_version: str = sklearn.__version__
-        self._default_model_version: str = os.getenv("AGNIVISION_DEFAULT_MODEL_VERSION", MODEL_VERSION_V1)
+        self._default_model_version: str = os.getenv("AGNIVISION_DEFAULT_MODEL_VERSION", MODEL_VERSION_V3)
         self._load_lock = threading.Lock()
 
         # Railway-safe startup: load only the configured default model.
