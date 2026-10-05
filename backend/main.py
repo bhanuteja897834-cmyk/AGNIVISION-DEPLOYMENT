@@ -18,7 +18,12 @@ import requests
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from typing import Optional
 from geo_validation import validate_geographic_domain
-from event_engine import cluster_observations_into_events, get_event_history_payload, associate_fresh_firms_hotspots
+from event_engine import (
+    cluster_observations_into_events,
+    get_event_history_payload,
+    associate_fresh_firms_hotspots,
+    build_event_object
+)
 from historical_baseline import historical_baseline_manager, get_historical_baseline_manager, HistoricalBaselineManager
 from anomaly_analysis import analyze_event_anomaly
 from evidence_fusion import fuse_event_evidence
@@ -344,9 +349,8 @@ def find_event(clean_id: str, mode: Optional[str] = None) -> Optional[dict]:
             for ev in DEMO_EVENTS_CACHE.get("events") or []:
                 if ev.get("event_id") == clean_id:
                     return ev
-            return None
 
-        if sel_mode in ("india", "all_india"):
+        elif sel_mode in ("india", "all_india"):
             for ev in INDIA_EVENTS_CACHE.get("events") or []:
                 if ev.get("event_id") == clean_id:
                     return ev
@@ -354,17 +358,32 @@ def find_event(clean_id: str, mode: Optional[str] = None) -> Optional[dict]:
             for ev in DEMO_EVENTS_CACHE.get("events") or []:
                 if ev.get("event_id") == clean_id:
                     return ev
-            return None
 
-        # Mode unspecified:
-        for ev in DEMO_EVENTS_CACHE.get("events") or []:
-            if ev.get("event_id") == clean_id:
-                return ev
-        for ev in INDIA_EVENTS_CACHE.get("events") or []:
-            if ev.get("event_id") == clean_id:
-                return ev
+        else:
+            # Mode unspecified:
+            for ev in DEMO_EVENTS_CACHE.get("events") or []:
+                if ev.get("event_id") == clean_id:
+                    return ev
+            for ev in INDIA_EVENTS_CACHE.get("events") or []:
+                if ev.get("event_id") == clean_id:
+                    return ev
 
-        return None
+    # 3. SQLite Fallback: Reconstruct on-demand if observations exist in firms_db
+    try:
+        if firms_db is not None:
+            db_obs = firms_db.query_hotspots_by_event_id(clean_id)
+            if db_obs:
+                is_singleton = (len(db_obs) == 1)
+                event_obj = build_event_object(clean_id, db_obs, is_singleton=is_singleton)
+                try:
+                    event_obj["system_classification"] = classify_thermal_event(event_obj).get("classification", "UNKNOWN")
+                except Exception:
+                    event_obj["system_classification"] = "Single Observation Event" if is_singleton else "ACTIVE_FIRE"
+                return event_obj
+    except Exception as e:
+        logger.warning(f"[EVENT_ENGINE] SQLite fallback lookup failed for {clean_id}: {e}")
+
+    return None
 
 # =========================================================
 # CONFIGURATION & ENVIRONMENT

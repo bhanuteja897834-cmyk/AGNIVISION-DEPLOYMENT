@@ -334,6 +334,42 @@ class FIRMSDatabase:
             )
             return cursor.rowcount
 
+    def query_hotspots_by_event_id(self, event_id: str) -> List[Dict[str, Any]]:
+        """
+        Queries all hotspot observations tagged with a specific physical event_id.
+        Performs read-only lookup, returning observations ordered chronologically.
+        """
+        if not event_id:
+            return []
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            rows = cursor.execute("""
+                SELECT id, raw_hash, source, satellite, instrument, latitude, longitude,
+                       bright_ti4, bright_ti5, scan, track, acq_date, acq_time,
+                       acquisition_datetime, confidence, frp, daynight, version,
+                       ingested_at, source_request_date, source_dataset,
+                       state, domain, event_id
+                FROM firms_hotspots
+                WHERE event_id = ?
+                ORDER BY acq_date ASC, acq_time ASC, id ASC;
+            """, (event_id,)).fetchall()
+            records = []
+            for r in rows:
+                d = dict(r)
+                d["observation_id"] = f"OBS-H-{d['id']}" if d.get("id") else None
+                if not d.get("state"):
+                    d["state"] = "Buffer / International" if d.get("domain") != "LAND" else None
+                d["geographic_validation"] = {
+                    "domain": d.get("domain") or "LAND",
+                    "state": d.get("state"),
+                    "district": None,
+                    "city": None,
+                    "status": "validated",
+                    "source": "Natural Earth Admin-1 / NOAA GLOBE"
+                }
+                records.append(d)
+            return records
+
     def query_unassociated_hotspots(
         self,
         limit: int = 5000,
