@@ -206,12 +206,17 @@ def _get_hotspot_event_lookup():
         return HOTSPOT_EVENT_LOOKUP
 
 
-def sync_fresh_firms_events(batch_size: int = 2000) -> int:
+def sync_fresh_firms_events(
+    batch_size: int = 250,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None
+) -> int:
     """
     BUG-01 Scalable Pipeline: Evaluates fresh unassociated NASA FIRMS satellite observations
     (WHERE event_id IS NULL) from SQLite firms_db, associates them with existing persistent
     events or creates new persistent EVT-XXXXXX events, updates event_id directly in firms_db,
     persists them to disk and refreshes the in-memory lookup.
+    Supports optional start_date and end_date to target specific ingestion date ranges.
     """
     global HOTSPOT_EVENT_LOOKUP
     _ensure_events_cache()
@@ -228,7 +233,12 @@ def sync_fresh_firms_events(batch_size: int = 2000) -> int:
             any_updated = False
 
             while True:
-                db_hotspots = firms_db.query_unassociated_hotspots(limit=eff_batch_size, enrich_geo=False)
+                db_hotspots = firms_db.query_unassociated_hotspots(
+                    limit=eff_batch_size,
+                    start_date=start_date,
+                    end_date=end_date,
+                    enrich_geo=False
+                )
                 if not db_hotspots:
                     break
 
@@ -420,11 +430,16 @@ _MAINTENANCE_STATUS = {
 }
 
 
-def run_database_maintenance_job(batch_size: int = 500) -> dict:
+def run_database_maintenance_job(
+    batch_size: int = 250,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None
+) -> dict:
     """
-    Safely backfills missing administrative states in controlled batches (500 per batch)
+    Safely backfills missing administrative states in controlled batches (250 per batch)
     yielding between chunks, then evaluates unassociated FIRMS observations into events.
     Thread-safe and non-blocking to server boot.
+    Supports optional start_date and end_date filtering for targeted event backfills.
     """
     global _MAINTENANCE_STATUS
     if not _MAINTENANCE_LOCK.acquire(blocking=False):
@@ -433,25 +448,35 @@ def run_database_maintenance_job(batch_size: int = 500) -> dict:
     try:
         _MAINTENANCE_STATUS["is_running"] = True
         _MAINTENANCE_STATUS["error"] = None
+        _MAINTENANCE_STATUS["start_date"] = start_date
+        _MAINTENANCE_STATUS["end_date"] = end_date
 
-        # 1. State attribution backfill in small controlled batches
-        fixed_states = firms_db.backfill_states_with_geo_validation(batch_size=batch_size)
+        # 1. State attribution backfill in small controlled batches (only when not date-scoped to specific event range)
+        fixed_states = 0
+        if not (start_date or end_date):
+            fixed_states = firms_db.backfill_states_with_geo_validation(batch_size=batch_size)
         _MAINTENANCE_STATUS["state_backfilled"] = fixed_states
 
         # 2. Fresh FIRMS event association
         _ensure_events_cache()
-        new_events = sync_fresh_firms_events(batch_size=batch_size)
+        new_events = sync_fresh_firms_events(
+            batch_size=batch_size,
+            start_date=start_date,
+            end_date=end_date
+        )
         _MAINTENANCE_STATUS["new_events_associated"] = new_events
         _MAINTENANCE_STATUS["last_run_at"] = time.time()
 
         logger.info(
             f"[MAINTENANCE] Job completed successfully: {fixed_states} states attributed, "
-            f"{new_events} new events associated."
+            f"{new_events} new events associated (start_date={start_date}, end_date={end_date})."
         )
         return {
             "status": "success",
             "state_backfilled": fixed_states,
             "new_events_associated": new_events,
+            "start_date": start_date,
+            "end_date": end_date,
             "timestamp": time.time()
         }
     except Exception as e:
@@ -469,11 +494,40 @@ def trigger_database_maintenance(payload: Optional[dict] = None):
     """
     On-demand maintenance endpoint to trigger bounded, batched state and event backfill
     without blocking application startup.
+    Supports optional 'start_date' and 'end_date' (YYYY-MM-DD) for date-scoped event backfill.
     """
     p = payload or {}
-    batch_size = int(p.get("batch_size") or 500)
-    threading.Thread(target=run_database_maintenance_job, kwargs={"batch_size": batch_size}, daemon=True).start()
-    return {"status": "started", "message": f"Maintenance job initiated in background with batch_size={batch_size}"}
+    batch_size = int(p.get("batch_size") or 250)
+    start_date = p.get("start_date")
+    end_date = p.get("end_date")
+
+    if start_date:
+        try:
+            d_start = datetime.datetime.strptime(str(start_date).strip(), "%Y-%m-%d").date()
+            start_date = d_start.strftime("%Y-%m-%d")
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=f"Invalid start_date format: must be YYYY-MM-DD ({e})")
+
+    if end_date:
+        try:
+            d_end = datetime.datetime.strptime(str(end_date).strip(), "%Y-%m-%d").date()
+            end_date = d_end.strftime("%Y-%m-%d")
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=f"Invalid end_date format: must be YYYY-MM-DD ({e})")
+
+    if start_date and end_date and start_date > end_date:
+        raise HTTPException(
+            status_code=400,
+            detail=f"start_date ({start_date}) must be prior or equal to end_date ({end_date})"
+        )
+
+    threading.Thread(
+        target=run_database_maintenance_job,
+        kwargs={"batch_size": batch_size, "start_date": start_date, "end_date": end_date},
+        daemon=True
+    ).start()
+    date_info = f", start_date={start_date}, end_date={end_date}" if (start_date or end_date) else ""
+    return {"status": "started", "message": f"Maintenance job initiated in background with batch_size={batch_size}{date_info}"}
 
 
 @app.get("/api/v1/maintenance/status")

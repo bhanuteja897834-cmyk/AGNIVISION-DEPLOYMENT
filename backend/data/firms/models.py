@@ -334,11 +334,18 @@ class FIRMSDatabase:
             )
             return cursor.rowcount
 
-    def query_unassociated_hotspots(self, limit: int = 5000, offset: int = 0, enrich_geo: bool = False) -> List[Dict[str, Any]]:
-        """Queries hotspots where event_id is NULL or empty and returns list of records."""
+    def query_unassociated_hotspots(
+        self,
+        limit: int = 5000,
+        offset: int = 0,
+        enrich_geo: bool = False,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Queries hotspots where event_id is NULL or empty within optional date bounds."""
         _, records = self.query_hotspots(
-            start_date="2020-01-01",
-            end_date="2035-01-01",
+            start_date=start_date or "2020-01-01",
+            end_date=end_date or "2035-01-01",
             limit=limit,
             offset=offset,
             unassociated_only=True,
