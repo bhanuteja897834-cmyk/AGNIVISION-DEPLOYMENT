@@ -214,6 +214,110 @@ class TestDateScopedBackfill(unittest.TestCase):
         )
         self.assertEqual(resp_inverted.status_code, 400)
 
+    def test_08_observability_zero_record_run(self):
+        """A. Observability: Successful run with 0 records queried sets 0 counters and error=None."""
+        import backend.main as main_mod
+        orig_db = main_mod.firms_db
+        main_mod.firms_db = self.db
+
+        try:
+            # Query range with no unassociated records (2025)
+            res = main_mod.run_database_maintenance_job(
+                batch_size=250,
+                start_date="2025-01-01",
+                end_date="2025-01-02"
+            )
+            self.assertEqual(res["status"], "success")
+            self.assertEqual(res["records_queried"], 0)
+            self.assertEqual(res["records_processed"], 0)
+            self.assertEqual(res["total_id_updates"], 0)
+            self.assertEqual(res["new_events_associated"], 0)
+
+            status = main_mod._MAINTENANCE_STATUS
+            self.assertFalse(status["is_running"])
+            self.assertIsNone(status["error"])
+            self.assertEqual(status["records_queried"], 0)
+            self.assertEqual(status["records_processed"], 0)
+            self.assertEqual(status["total_id_updates"], 0)
+            self.assertEqual(status["new_events_associated"], 0)
+        finally:
+            main_mod.firms_db = orig_db
+
+    def test_09_observability_exception_propagation(self):
+        """B. Observability: An internal exception inside association is surfaced in maintenance status."""
+        import backend.main as main_mod
+        orig_db = main_mod.firms_db
+        main_mod.firms_db = self.db
+
+        class FailingFirmsDB:
+            def query_unassociated_hotspots(self, *args, **kwargs):
+                raise RuntimeError("Simulated database failure during association")
+
+        main_mod.firms_db = FailingFirmsDB()
+
+        try:
+            res = main_mod.run_database_maintenance_job(
+                batch_size=250,
+                start_date="2026-10-01",
+                end_date="2026-10-05"
+            )
+            self.assertEqual(res["status"], "error")
+            self.assertIn("Simulated database failure", res["error"])
+            self.assertIn("RuntimeError", res["error"])
+
+            status = main_mod._MAINTENANCE_STATUS
+            self.assertFalse(status["is_running"])
+            self.assertIsNotNone(status["error"])
+            self.assertIn("RuntimeError", status["error"])
+        finally:
+            main_mod.firms_db = orig_db
+
+    def test_10_observability_counters_and_updates(self):
+        """C & D. Observability: Physical event_id updates and new events are counted accurately."""
+        import backend.main as main_mod
+        from data.firms.normalizer import normalize_firms_record
+        orig_db = main_mod.firms_db
+        main_mod.firms_db = self.db
+
+        # Insert fresh unique records for this test
+        fresh_records = [
+            {
+                "latitude": 27.1234, "longitude": 81.1234,
+                "acq_date": "2026-10-03", "acq_time": "0915",
+                "acquisition_datetime": "2026-10-03T09:15:00Z",
+                "brightness": 331.0, "bright_ti4": 331.0, "bright_ti5": 297.0,
+                "frp": 14.0, "confidence": "nominal", "daynight": "D",
+                "source": "VIIRS_NOAA20_NRT", "satellite": "NOAA-20", "instrument": "VIIRS",
+                "version": "2.0NRT", "state": "Uttar Pradesh", "domain": "LAND",
+                "source_request_date": "2026-10-03"
+            }
+        ]
+        norm = [normalize_firms_record(r, source="VIIRS_NOAA20_NRT")[0] for r in fresh_records]
+        self.db.insert_hotspots([n for n in norm if n])
+
+        try:
+            res = main_mod.run_database_maintenance_job(
+                batch_size=250,
+                start_date="2026-10-03",
+                end_date="2026-10-03"
+            )
+            self.assertEqual(res["status"], "success")
+            self.assertEqual(res["records_queried"], 1)
+            self.assertEqual(res["records_processed"], 1)
+            self.assertEqual(res["total_id_updates"], 1)
+            self.assertEqual(res["new_events_associated"], 1)
+
+            status = main_mod._MAINTENANCE_STATUS
+            self.assertFalse(status["is_running"])
+            self.assertIsNone(status["error"])
+            self.assertEqual(status["records_queried"], 1)
+            self.assertEqual(status["records_processed"], 1)
+            self.assertEqual(status["total_id_updates"], 1)
+            self.assertEqual(status["new_events_associated"], 1)
+        finally:
+            main_mod.firms_db = orig_db
+
 
 if __name__ == "__main__":
     unittest.main()
+

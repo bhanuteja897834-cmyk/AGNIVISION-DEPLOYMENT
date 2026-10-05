@@ -223,6 +223,7 @@ def sync_fresh_firms_events(
     with EVENTS_CACHE_LOCK:
         india_events = INDIA_EVENTS_CACHE.get("events")
         if not india_events:
+            logger.warning("[EVENT_ENGINE] sync_fresh_firms_events aborted: INDIA_EVENTS_CACHE is empty.")
             return 0
         try:
             # Scalable Pipeline: query records requiring association (WHERE event_id IS NULL)
@@ -230,6 +231,8 @@ def sync_fresh_firms_events(
             eff_batch_size = max(100, int(batch_size))
             total_new_events = 0
             total_id_updates = 0
+            total_queried = 0
+            total_processed = 0
             any_updated = False
 
             while True:
@@ -242,12 +245,17 @@ def sync_fresh_firms_events(
                 if not db_hotspots:
                     break
 
+                total_queried += len(db_hotspots)
+                _MAINTENANCE_STATUS["records_queried"] = total_queried
+
                 existing_fires = INDIA_EVENTS_CACHE.get("fires") or []
                 updated_events, updated_fires, new_cnt = associate_fresh_firms_hotspots(
                     hotspot_records=db_hotspots,
                     existing_events=india_events,
                     existing_fires=existing_fires
                 )
+                total_processed += len(db_hotspots)
+                _MAINTENANCE_STATUS["records_processed"] = total_processed
 
                 # Persist newly minted, linked, or baseline synchronized event_ids back into SQLite database
                 lookup = _get_hotspot_event_lookup()
@@ -279,8 +287,10 @@ def sync_fresh_firms_events(
                 if id_updates:
                     firms_db.update_hotspot_event_ids(id_updates)
                     total_id_updates += len(id_updates)
+                    _MAINTENANCE_STATUS["total_id_updates"] = total_id_updates
 
                 total_new_events += new_cnt
+                _MAINTENANCE_STATUS["new_events_associated"] = total_new_events
                 if new_cnt > 0 or len(updated_fires) > len(existing_fires):
                     any_updated = True
                     india_events = updated_events
@@ -305,8 +315,8 @@ def sync_fresh_firms_events(
                 )
             return total_new_events
         except Exception as e:
-            logger.warning(f"[EVENT_ENGINE] Error in sync_fresh_firms_events: {e}")
-            return 0
+            logger.exception(f"[EVENT_ENGINE] Error in sync_fresh_firms_events: {type(e).__name__}: {e}")
+            raise
 
 
 # Connect automatic sync scheduler post-sync hook to the event association pipeline
@@ -425,8 +435,13 @@ _MAINTENANCE_STATUS = {
     "is_running": False,
     "last_run_at": None,
     "state_backfilled": 0,
+    "records_queried": 0,
+    "records_processed": 0,
+    "total_id_updates": 0,
     "new_events_associated": 0,
-    "error": None
+    "error": None,
+    "start_date": None,
+    "end_date": None
 }
 
 
@@ -448,6 +463,10 @@ def run_database_maintenance_job(
     try:
         _MAINTENANCE_STATUS["is_running"] = True
         _MAINTENANCE_STATUS["error"] = None
+        _MAINTENANCE_STATUS["records_queried"] = 0
+        _MAINTENANCE_STATUS["records_processed"] = 0
+        _MAINTENANCE_STATUS["total_id_updates"] = 0
+        _MAINTENANCE_STATUS["new_events_associated"] = 0
         _MAINTENANCE_STATUS["start_date"] = start_date
         _MAINTENANCE_STATUS["end_date"] = end_date
 
@@ -474,16 +493,27 @@ def run_database_maintenance_job(
         return {
             "status": "success",
             "state_backfilled": fixed_states,
+            "records_queried": _MAINTENANCE_STATUS.get("records_queried", 0),
+            "records_processed": _MAINTENANCE_STATUS.get("records_processed", 0),
+            "total_id_updates": _MAINTENANCE_STATUS.get("total_id_updates", 0),
             "new_events_associated": new_events,
             "start_date": start_date,
             "end_date": end_date,
             "timestamp": time.time()
         }
     except Exception as e:
-        err_msg = str(e)
+        err_msg = f"{type(e).__name__}: {e}"
         _MAINTENANCE_STATUS["error"] = err_msg
-        logger.warning(f"[MAINTENANCE] Error during maintenance job: {err_msg}")
-        return {"status": "error", "error": err_msg}
+        _MAINTENANCE_STATUS["last_run_at"] = time.time()
+        logger.exception(f"[MAINTENANCE] Error during maintenance job: {err_msg}")
+        return {
+            "status": "error",
+            "error": err_msg,
+            "records_queried": _MAINTENANCE_STATUS.get("records_queried", 0),
+            "records_processed": _MAINTENANCE_STATUS.get("records_processed", 0),
+            "total_id_updates": _MAINTENANCE_STATUS.get("total_id_updates", 0),
+            "new_events_associated": _MAINTENANCE_STATUS.get("new_events_associated", 0)
+        }
     finally:
         _MAINTENANCE_STATUS["is_running"] = False
         _MAINTENANCE_LOCK.release()
