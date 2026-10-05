@@ -2435,7 +2435,7 @@ def get_temporal_hotspots(
             if match.get("risk_score") is not None and rec.get("risk_score") is None:
                 rec["risk_score"] = match.get("risk_score")
         else:
-            rec["event_id"] = None
+            rec["event_id"] = rec.get("event_id") or None
             rec["observation_id"] = f"OBS-H-{rec.get('id')}" if rec.get("id") else None
             rec["persistence_days"] = 1
             rec["event_type"] = None

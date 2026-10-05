@@ -22,8 +22,8 @@ EXISTING_DIR = os.path.join(DATA_DIR, "existing")
 INDIA_DIR = os.path.join(DATA_DIR, "india")
 
 EASTERN_INDIA_FILE = os.path.join(EXISTING_DIR, "firms_eastern_india_918.json")
-INDIA_OBSERVATIONS_FILE = os.path.join(INDIA_DIR, "firms_india_observations.json")
-INDIA_EVENTS_FILE = os.path.join(INDIA_DIR, "firms_india_events.json")
+DEFAULT_INDIA_OBSERVATIONS_FILE = os.path.join(INDIA_DIR, "firms_india_observations.json")
+DEFAULT_INDIA_EVENTS_FILE = os.path.join(INDIA_DIR, "firms_india_events.json")
 INDIA_RAW_CSV_FILE = os.path.join(INDIA_DIR, "firms_india_raw.csv")
 
 EASTERN_INDIA_BBOX = "82,20,90,27"
@@ -31,9 +31,63 @@ INDIA_BBOX = "67,7,98,38"
 SOURCE = "VIIRS_NOAA20_NRT"
 
 
+def get_persistent_data_dir() -> Optional[str]:
+    """
+    Returns persistent storage directory if configured via environment.
+    Checks AGNI_PERSISTENT_DATA_DIR or the parent directory of AGNI_DB_PATH.
+    For Railway, AGNI_DB_PATH is typically '/app/persistent_data/agnivision.db',
+    giving persistent directory '/app/persistent_data'.
+    """
+    if os.environ.get("AGNI_PERSISTENT_DATA_DIR"):
+        return os.environ["AGNI_PERSISTENT_DATA_DIR"].replace("\\", "/")
+    db_env = os.environ.get("AGNI_DB_PATH")
+    if db_env:
+        candidate_dir = os.path.dirname(db_env).replace("\\", "/")
+        if "persistent" in candidate_dir.lower() or os.path.basename(candidate_dir) == "persistent_data":
+            return candidate_dir
+    return None
+
+
+def get_india_events_file() -> str:
+    """
+    Resolves the active path for firms_india_events.json.
+    Prefers AGNI_EVENTS_PATH or persistent storage directory when configured,
+    falling back to repository default.
+    """
+    if os.environ.get("AGNI_EVENTS_PATH"):
+        return os.environ["AGNI_EVENTS_PATH"].replace("\\", "/")
+    p_dir = get_persistent_data_dir()
+    if p_dir:
+        return f"{p_dir}/firms_india_events.json"
+    return DEFAULT_INDIA_EVENTS_FILE
+
+
+def get_india_observations_file() -> str:
+    """
+    Resolves the active path for firms_india_observations.json.
+    Prefers AGNI_OBSERVATIONS_PATH or persistent storage directory when configured,
+    falling back to repository default.
+    """
+    if os.environ.get("AGNI_OBSERVATIONS_PATH"):
+        return os.environ["AGNI_OBSERVATIONS_PATH"].replace("\\", "/")
+    p_dir = get_persistent_data_dir()
+    if p_dir:
+        return f"{p_dir}/firms_india_observations.json"
+    return DEFAULT_INDIA_OBSERVATIONS_FILE
+
+
+# Backward compatibility references
+INDIA_OBSERVATIONS_FILE = get_india_observations_file()
+INDIA_EVENTS_FILE = get_india_events_file()
+
+
 def ensure_directories():
     os.makedirs(EXISTING_DIR, exist_ok=True)
     os.makedirs(INDIA_DIR, exist_ok=True)
+    events_dir = os.path.dirname(os.path.abspath(get_india_events_file()))
+    os.makedirs(events_dir, exist_ok=True)
+    obs_dir = os.path.dirname(os.path.abspath(get_india_observations_file()))
+    os.makedirs(obs_dir, exist_ok=True)
 
 
 def sanitize_log(text: str, secret: Optional[str] = None) -> str:
@@ -90,36 +144,44 @@ class IndiaFirmsManager:
     def load_cached_india_observations(self) -> Optional[Dict[str, Any]]:
         """
         Loads cached India-wide observations from disk if available.
+        Prefers persistent cache if it exists, otherwise bootstraps from default baseline.
         """
         if self._cached_india_data:
             return self._cached_india_data
 
-        if os.path.exists(INDIA_OBSERVATIONS_FILE):
+        obs_file = get_india_observations_file()
+        target_path = obs_file if os.path.exists(obs_file) else DEFAULT_INDIA_OBSERVATIONS_FILE
+        if os.path.exists(target_path):
             try:
-                with open(INDIA_OBSERVATIONS_FILE, "r", encoding="utf-8") as f:
+                with open(target_path, "r", encoding="utf-8") as f:
                     data = json.load(f)
                     if isinstance(data, dict) and "fires" in data and isinstance(data["fires"], list):
                         self._cached_india_data = data
-                        logger.info(f"[INDIA_FIRMS] Loaded {len(data['fires'])} India-wide observations from cache.")
+                        logger.info(f"[INDIA_FIRMS] Loaded {len(data['fires'])} India-wide observations from {target_path}.")
                         return data
             except Exception as e:
-                logger.warning(f"[INDIA_FIRMS] Could not read cached India observations: {e}")
+                logger.warning(f"[INDIA_FIRMS] Could not read cached India observations from {target_path}: {e}")
         return None
 
     def load_cached_india_events(self) -> Optional[List[Dict[str, Any]]]:
         """
         Loads cached India-wide persistent events from disk if available.
+        Prefers persistent cache if it exists, otherwise bootstraps from default baseline.
         """
-        if os.path.exists(INDIA_EVENTS_FILE):
+        events_file = get_india_events_file()
+        target_path = events_file if os.path.exists(events_file) else DEFAULT_INDIA_EVENTS_FILE
+        if os.path.exists(target_path):
             try:
-                with open(INDIA_EVENTS_FILE, "r", encoding="utf-8") as f:
+                with open(target_path, "r", encoding="utf-8") as f:
                     data = json.load(f)
                     if isinstance(data, dict) and "events" in data and isinstance(data["events"], list):
+                        logger.info(f"[INDIA_FIRMS] Loaded {len(data['events'])} India-wide events from {target_path}.")
                         return data["events"]
                     if isinstance(data, list):
+                        logger.info(f"[INDIA_FIRMS] Loaded {len(data)} India-wide events from {target_path}.")
                         return data
             except Exception as e:
-                logger.warning(f"[INDIA_FIRMS] Could not read cached India events: {e}")
+                logger.warning(f"[INDIA_FIRMS] Could not read cached India events from {target_path}: {e}")
         return None
 
     def save_india_events(self, events: List[Dict[str, Any]], total_observations: int = 0) -> bool:
@@ -127,8 +189,25 @@ class IndiaFirmsManager:
         Saves India-wide persistent events to disk.
         """
         ensure_directories()
+        events_file = get_india_events_file()
+
+        # Safety check: if target file exists and already contains MORE events, do not overwrite with fewer events
+        if os.path.exists(events_file):
+            try:
+                with open(events_file, "r", encoding="utf-8") as f:
+                    existing = json.load(f)
+                existing_count = existing.get("count", 0) if isinstance(existing, dict) else len(existing) if isinstance(existing, list) else 0
+                if existing_count > len(events):
+                    logger.warning(
+                        f"[INDIA_FIRMS] Safety abort: existing cache has {existing_count} events, "
+                        f"refusing to overwrite with smaller {len(events)} events list."
+                    )
+                    return False
+            except Exception as e:
+                logger.warning(f"[INDIA_FIRMS] Could not verify existing cache event count: {e}")
+
         try:
-            temp_file = INDIA_EVENTS_FILE + ".tmp"
+            temp_file = events_file + ".tmp"
             with open(temp_file, "w", encoding="utf-8") as f:
                 json.dump({
                     "count": len(events),
@@ -136,11 +215,11 @@ class IndiaFirmsManager:
                     "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                     "events": events
                 }, f, indent=2)
-            os.replace(temp_file, INDIA_EVENTS_FILE)
-            logger.info(f"[INDIA_FIRMS] Saved {len(events)} India-wide events to disk.")
+            os.replace(temp_file, events_file)
+            logger.info(f"[INDIA_FIRMS] Saved {len(events)} India-wide events to {events_file}.")
             return True
         except Exception as e:
-            logger.error(f"[INDIA_FIRMS] Could not save India events: {e}")
+            logger.error(f"[INDIA_FIRMS] Could not save India events to {events_file}: {e}")
             return False
 
     def save_india_observations(self, fires: List[Dict[str, Any]]) -> bool:
@@ -148,8 +227,25 @@ class IndiaFirmsManager:
         Saves updated India-wide observations to disk cache.
         """
         ensure_directories()
+        obs_file = get_india_observations_file()
+
+        # Safety check: if target file exists and already contains MORE fires, do not overwrite with fewer fires
+        if os.path.exists(obs_file):
+            try:
+                with open(obs_file, "r", encoding="utf-8") as f:
+                    existing = json.load(f)
+                existing_count = len(existing.get("fires", [])) if isinstance(existing, dict) else 0
+                if existing_count > len(fires):
+                    logger.warning(
+                        f"[INDIA_FIRMS] Safety abort: existing cache has {existing_count} observations, "
+                        f"refusing to overwrite with smaller {len(fires)} observations list."
+                    )
+                    return False
+            except Exception as e:
+                logger.warning(f"[INDIA_FIRMS] Could not verify existing cache observation count: {e}")
+
         try:
-            temp_file = INDIA_OBSERVATIONS_FILE + ".tmp"
+            temp_file = obs_file + ".tmp"
             payload = {
                 "mode": "india",
                 "region": "India-wide National Coverage",
@@ -162,12 +258,12 @@ class IndiaFirmsManager:
             }
             with open(temp_file, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2)
-            os.replace(temp_file, INDIA_OBSERVATIONS_FILE)
+            os.replace(temp_file, obs_file)
             self._cached_india_data = payload
-            logger.info(f"[INDIA_FIRMS] Saved {len(fires)} India observations to disk cache.")
+            logger.info(f"[INDIA_FIRMS] Saved {len(fires)} India observations to {obs_file}.")
             return True
         except Exception as e:
-            logger.error(f"[INDIA_FIRMS] Could not save India observations cache: {e}")
+            logger.error(f"[INDIA_FIRMS] Could not save India observations cache to {obs_file}: {e}")
             return False
 
     def fetch_and_cache_india_observations(
@@ -326,11 +422,12 @@ class IndiaFirmsManager:
         }
 
         # Cache to disk
+        obs_file = get_india_observations_file()
         try:
-            temp_file = INDIA_OBSERVATIONS_FILE + ".tmp"
+            temp_file = obs_file + ".tmp"
             with open(temp_file, "w", encoding="utf-8") as f:
                 json.dump(result_payload, f, indent=2)
-            os.replace(temp_file, INDIA_OBSERVATIONS_FILE)
+            os.replace(temp_file, obs_file)
             self._cached_india_data = result_payload
             logger.info(f"[INDIA_FIRMS] Saved India-wide cache ({len(fires)} observations) to disk.")
         except Exception as e:
@@ -343,7 +440,9 @@ class IndiaFirmsManager:
         Returns status summary of available datasets.
         """
         has_eastern = os.path.exists(EASTERN_INDIA_FILE)
-        has_india = os.path.exists(INDIA_OBSERVATIONS_FILE)
+        obs_file = get_india_observations_file()
+        target_obs = obs_file if os.path.exists(obs_file) else DEFAULT_INDIA_OBSERVATIONS_FILE
+        has_india = os.path.exists(target_obs)
 
         eastern_count = 0
         if has_eastern:
@@ -358,7 +457,7 @@ class IndiaFirmsManager:
         india_outside = 0
         if has_india:
             try:
-                with open(INDIA_OBSERVATIONS_FILE, "r", encoding="utf-8") as f:
+                with open(target_obs, "r", encoding="utf-8") as f:
                     d = json.load(f)
                     india_count = d.get("count", len(d.get("fires", [])))
                     india_outside = d.get("observations_outside_eastern_bbox", 0)
