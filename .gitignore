@@ -45,3 +45,15 @@ backend/data/new_dataset/AGNIVISION_final_model.zip
 # Git LFS models
 # These are intentionally NOT ignored:
 # backend/data/models/*.joblib
+
+# Keep locally generated runtime data out of version control
+/backend/verified_events.json
+/backend/asset_cache.json
+/backend/data/weather_cache.json
+/backend/geo_cache.json
+/backend/data/india/
+/persistent_data/
+/data/hotspots.db
+/data/hotspots.db-wal
+/data/hotspots.db-shm
+/data/hotspots.db-journal
