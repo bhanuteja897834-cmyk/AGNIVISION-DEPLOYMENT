@@ -117,27 +117,13 @@ export async function fetchFIRMSSyncStatus({ signal } = {}) {
 /**
  * Trigger an on-demand manual FIRMS synchronization (Stage 2C).
  */
-export async function triggerFIRMSSync(payload = {}, { signal } = {}) {
-  const url = `${API_BASE}/api/v1/hotspots/sync`;
-  const response = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-    signal
+export function triggerFIRMSSync(request, payload = {}, { signal } = {}) {
+  return request("/api/v1/hotspots/sync", {
+    payload,
+    signal,
+    validate: (data) => (data.status === "success" || data.status === "partial_error") &&
+      Number.isSafeInteger(data.inserted) && data.inserted >= 0,
   });
-  if (!response.ok) {
-    let errorDetail = `HTTP ${response.status}: Failed to trigger FIRMS sync`;
-    try {
-      const errJson = await response.json();
-      if (errJson?.detail) {
-        errorDetail = errJson.detail;
-      }
-    } catch {
-      // ignore
-    }
-    throw new Error(errorDetail);
-  }
-  return response.json();
 }
 
 /**

@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from "react";
+import { useAuth } from "../auth/AuthProvider.jsx";
 
 const CLASSIFICATION_OPTIONS = [
   {
@@ -49,8 +50,11 @@ export default function HumanVerificationPanel({
   onVerify,
   verifying = false,
   verifiedLabel = null,
-  verificationMessage = ""
+  verificationMessage = "",
+  unavailableReason = "",
 }) {
+  const auth = useAuth();
+  const blocked = auth.block("verification:write") || unavailableReason;
   const [selectedChoice, setSelectedChoice] = useState(verifiedLabel || null);
 
   // Sync choice when verifiedLabel changes externally
@@ -80,11 +84,21 @@ export default function HumanVerificationPanel({
       : "No mapped industrial facilities within 5km";
 
   const handleConfirm = () => {
-    if (!selectedChoice || verifying) return;
+    if (!selectedChoice || verifying || blocked) return;
     if (onVerify) {
       onVerify(selectedChoice);
     }
   };
+
+  if (blocked) {
+    return (
+      <section className="inspection-section human-verification-redesign">
+        <h3>Human Verification</h3>
+        <p role="status">{blocked}</p>
+        {verificationMessage && <p>{verificationMessage}</p>}
+      </section>
+    );
+  }
 
   return (
     <section className="inspection-section human-verification-redesign">

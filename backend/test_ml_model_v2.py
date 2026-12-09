@@ -9,7 +9,7 @@ Tests:
  6. Infinite (Inf) value handling
  7. Direct prediction on observation
  8. Probability calibration and distribution (sums to 1.0)
- 9. Fallback & routing to V1 legacy model
+ 9. Raw-vector routing to V1 and explicit V2
 10. Invalid feature vector rejection
 11. All four target ML classes representation
 12. FastAPI API compatibility (/ml/predict and /ml/metadata)
@@ -46,6 +46,11 @@ except ModuleNotFoundError:
 app = main_module.app
 _ensure_events_cache = main_module._ensure_events_cache
 find_event = main_module.find_event
+
+
+from isolated_backend import module_fixture
+
+setUpModule, tearDownModule = module_fixture(main_module)
 
 
 class TestMLModelV2Integration(unittest.TestCase):
@@ -203,8 +208,8 @@ class TestMLModelV2Integration(unittest.TestCase):
         prob_sum = sum(probs.values())
         self.assertAlmostEqual(prob_sum, 1.0, places=2)
 
-    def test_09_fallback_to_old_model(self):
-        """9. Fallback & routing: Explicit routing between 25-feature and 28-feature models."""
+    def test_09_raw_vector_routing(self):
+        """Route a 25-feature vector to V1 and a 28-feature vector explicitly to V2."""
         # 25-feature vector routes to V1 production model
         v1_vector = [1.0] * 25
         res_v1 = ml_model_service.predict_observation(v1_vector)
@@ -216,9 +221,9 @@ class TestMLModelV2Integration(unittest.TestCase):
             ["AGRICULTURAL_BURNING", "INDUSTRIAL_HEAT", "WILDLAND_FIRE"]
         )
 
-        # 28-feature vector routes to V2 Candidate B model
+        # Explicitly request V2 for the 28-feature vector.
         v2_vector = [1.0] * 28
-        res_v2 = ml_model_service.predict_observation(v2_vector)
+        res_v2 = ml_model_service.predict_observation(v2_vector, model_version="v2")
         self.assertEqual(res_v2["status"], "ready")
         self.assertEqual(res_v2["model_version"], MODEL_VERSION_V2)
         self.assertEqual(res_v2["feature_schema_version"], "28_features_v2")

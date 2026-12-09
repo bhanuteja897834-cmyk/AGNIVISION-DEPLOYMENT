@@ -56,7 +56,7 @@ export default function VerificationView({
     let active = true;
     if (Array.isArray(verifiedEvents)) {
       verifiedEvents.forEach((v) => {
-        const eid = v.event_id || v.features?.event_id;
+        const eid = v.event_id;
         if (eid && !classifications[eid]) {
           fetch(`${API_BASE}/events/${eid}/classification`)
             .then((res) => (res.ok ? res.json() : null))
@@ -83,12 +83,12 @@ export default function VerificationView({
       const eid = e.event_id;
       // Match against verifiedEvents by event_id or centroid proximity
       const vMatch = verifiedEvents.find((v) => {
-        const vEid = v.event_id || v.features?.event_id;
+        const vEid = v.event_id;
         if (vEid) {
           return Boolean(eid && vEid.toUpperCase() === eid.toUpperCase());
         }
-        const vLat = Number(v.event?.latitude);
-        const vLon = Number(v.event?.longitude);
+        const vLat = v.event?.latitude;
+        const vLon = v.event?.longitude;
         const cLat = Number(e.centroid?.latitude);
         const cLon = Number(e.centroid?.longitude);
         return (

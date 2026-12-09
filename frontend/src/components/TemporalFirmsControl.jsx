@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from "react";
 import TimelinePlaybackControl from "./TimelinePlaybackControl";
 import { fetchFIRMSSyncStatus, triggerFIRMSSync } from "../api/firmsApi.js";
 import { formatDisplayDate } from "../utils/dateUtils.js";
+import { useAuth } from "../auth/AuthProvider.jsx";
 
 /**
  * Compact date-range filtering control and temporal playback scrubber for NASA FIRMS Hotspots.
@@ -26,6 +27,8 @@ export default function TemporalFirmsControl({
   retry,
   validationError
 }) {
+  const auth = useAuth();
+  const syncBlock = auth.block("firms:sync", true);
   const [localStart, setLocalStart] = useState(startDate);
   const [localEnd, setLocalEnd] = useState(endDate);
   const [customFormError, setCustomFormError] = useState(null);
@@ -71,12 +74,15 @@ export default function TemporalFirmsControl({
   }, [loadSyncStatus]);
 
   const handleSyncNow = async () => {
+    if (syncBlock || syncingNow || syncStatus?.is_syncing) return;
     setSyncingNow(true);
     setSyncFeedback(null);
     try {
-      const res = await triggerFIRMSSync({ days: 3 });
-      const inserted = res.inserted || 0;
-      setSyncFeedback(inserted > 0 ? `+${inserted} new` : "Up to date");
+      const res = await triggerFIRMSSync(auth.request, { days: 3 });
+      const inserted = res.inserted;
+      setSyncFeedback(res.status === "partial_error"
+        ? `Sync incomplete. ${inserted} new records.`
+        : inserted > 0 ? `+${inserted} new` : "Up to date");
       await loadSyncStatus();
       if (retry) retry();
     } catch (err) {
@@ -355,8 +361,9 @@ export default function TemporalFirmsControl({
                 type="button"
                 className="firms-sync-now-btn"
                 onClick={handleSyncNow}
-                disabled={syncingNow || syncStatus?.is_syncing}
-                title="Trigger manual on-demand FIRMS synchronization"
+                disabled={Boolean(syncBlock) || syncingNow || syncStatus?.is_syncing}
+                title={syncBlock || "Trigger manual on-demand FIRMS synchronization"}
+                aria-describedby={syncBlock ? "manual-sync-access" : undefined}
               >
                 {syncingNow ? "Syncing…" : "Sync Now"}
               </button>
@@ -377,6 +384,7 @@ export default function TemporalFirmsControl({
                 15m cycle
               </span>
             </div>
+            {syncBlock && <p id="manual-sync-access" className="firms-sync-info-row" role="status">{syncBlock}</p>}
           </div>
         );
       })()}

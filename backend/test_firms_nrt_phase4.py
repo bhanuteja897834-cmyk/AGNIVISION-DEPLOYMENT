@@ -46,6 +46,11 @@ except ImportError:
     import main as main_module
 
 
+from isolated_backend import module_fixture
+
+setUpModule, tearDownModule = module_fixture(main_module)
+
+
 class TestFIRMSNearRealTimeMonitoringPhase4(unittest.TestCase):
     def setUp(self):
         self.mock_ingestion = MagicMock(spec=FIRMSIngestionService)

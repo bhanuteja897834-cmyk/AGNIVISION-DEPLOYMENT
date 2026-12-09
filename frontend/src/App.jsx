@@ -1,5 +1,7 @@
 import React, {
   Component,
+  Suspense,
+  lazy,
   useEffect,
   useMemo,
   useRef,
@@ -11,13 +13,15 @@ import "./App.css";
 
 import Navbar from "./components/Navbar";
 import Dashboard from "./components/Dashboard";
-import GeoMap from "./components/GeoMap";
-import VerificationView from "./components/VerificationView";
-import TemporalExplorer from "./components/TemporalExplorer";
-import EventEvaluation from "./components/EventEvaluation";
-import HistoryView from "./components/HistoryView";
 import { calculateDateRange } from "./utils/dateUtils.js";
+import { useAuth } from "./auth/AuthProvider.jsx";
+import { submitVerification, VerificationConflict } from "./api/protectedApi.js";
 
+const GeoMap = lazy(() => import("./components/GeoMap.jsx"));
+const VerificationView = lazy(() => import("./components/VerificationView.jsx"));
+const TemporalExplorer = lazy(() => import("./components/TemporalExplorer.jsx"));
+const EventEvaluation = lazy(() => import("./components/EventEvaluation.jsx"));
+const HistoryView = lazy(() => import("./components/HistoryView.jsx"));
 
 /* =========================================================
    ERROR BOUNDARY
@@ -233,6 +237,7 @@ function classifyRisk(h) {
 ========================================================= */
 
 function AppMain() {
+  const auth = useAuth();
   const [theme, setTheme] = useState(() => {
     try {
       const saved = localStorage.getItem("agnivision_theme");
@@ -541,6 +546,8 @@ function AppMain() {
     }
 
     setSelectedFire(fire);
+    setVerifiedLabel(null);
+    setVerificationMessage("");
     setAssetError(false);
 
     const lat = num(fire?.latitude, null);
@@ -687,7 +694,9 @@ function AppMain() {
   ------------------------------------------------------- */
 
   async function verifySelectedEvent(label) {
-    if (!selectedFire || verifyingEvent) return;
+    if (!selectedFire || verifyingEvent || auth.block("verification:write")) return;
+    const eventId = String(selectedFire.event_id ?? "").trim();
+    if (!eventId) return;
 
     const latitude = num(selectedFire?.latitude, null);
     const longitude = num(selectedFire?.longitude, null);
@@ -738,36 +747,29 @@ function AppMain() {
     setVerificationMessage("");
 
     try {
-      const response = await fetch(`${API_BASE}/verify-event`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          latitude,
-          longitude,
-          acq_date: selectedFire?.acq_date ?? null,
-          acq_time: selectedFire?.acq_time ?? null,
-          source: "NASA FIRMS",
-          features,
-          label
-        })
+      await submitVerification(auth.request, {
+        event_id: eventId,
+        expected_revision: null,
+        latitude,
+        longitude,
+        acq_date: selectedFire?.acq_date ?? null,
+        acq_time: selectedFire?.acq_time ?? null,
+        source: "NASA FIRMS",
+        features,
+        label,
+        mode: dataMode,
       });
 
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data?.detail?.message || data?.detail || "Verification failed");
-      }
-
       setVerifiedLabel(label);
-      setVerificationMessage(
-        data?.replaced_existing
-          ? "Verification updated in the learning dataset."
-          : "Event added to the learning dataset."
-      );
+      setVerificationMessage("Event added to the learning dataset.");
       loadVerifiedEvents();
     } catch (error) {
-      console.error("Event verification failed:", error);
-      setVerificationMessage(error.message || "Verification failed.");
+      if (error instanceof VerificationConflict) {
+        loadVerifiedEvents();
+        setVerificationMessage("Another analyst saved this event. Open Evaluate Event to reload the saved decision.");
+      } else {
+        setVerificationMessage(error.message || "Verification failed.");
+      }
     } finally {
       setVerifyingEvent(false);
     }
@@ -940,118 +942,121 @@ function AppMain() {
       />
 
       <div className="app-main-body">
-        {activeTab === "dashboard" && (
-          <Dashboard
-            fires={fires}
-            loading={loading}
-            error={pageError}
-            verifiedEvents={verifiedEvents}
-            loadingVerified={loadingVerified}
-            onSelectObservation={handleSelectFromDashboard}
-            onInspectCoordinates={handleInspectCoordinates}
-            selectedFire={selectedFire}
-            dateRange={dateRange}
-            setDateRange={setDateRange}
-          />
-        )}
+        <Suspense fallback={<p className="dashboard-loading-state" role="status">Loading view…</p>}>
+          {activeTab === "dashboard" && (
+            <Dashboard
+              fires={fires}
+              loading={loading}
+              error={pageError}
+              verifiedEvents={verifiedEvents}
+              loadingVerified={loadingVerified}
+              onSelectObservation={handleSelectFromDashboard}
+              onInspectCoordinates={handleInspectCoordinates}
+              selectedFire={selectedFire}
+              dateRange={dateRange}
+              setDateRange={setDateRange}
+            />
+          )}
 
-        {activeTab === "verification" && (
-          <VerificationView
-            fires={fires}
-            verifiedEvents={verifiedEvents}
-            loadingVerified={loadingVerified}
-            onSelectObservation={handleSelectFromDashboard}
-            onInspectCoordinates={handleInspectCoordinates}
-            onOpenEvaluation={(eventId) => {
-              setTemporalEventId(eventId);
-              setActiveTab("evaluation");
-            }}
-            onOpenTemporal={(eventId) => {
-              setTemporalEventId(eventId);
-              setActiveTab("temporal");
-            }}
-            onRefreshVerified={loadVerifiedEvents}
-          />
-        )}
+          {activeTab === "verification" && (
+            <VerificationView
+              fires={fires}
+              verifiedEvents={verifiedEvents}
+              loadingVerified={loadingVerified}
+              onSelectObservation={handleSelectFromDashboard}
+              onInspectCoordinates={handleInspectCoordinates}
+              onOpenEvaluation={(eventId) => {
+                setTemporalEventId(eventId);
+                setActiveTab("evaluation");
+              }}
+              onOpenTemporal={(eventId) => {
+                setTemporalEventId(eventId);
+                setActiveTab("temporal");
+              }}
+              onRefreshVerified={loadVerifiedEvents}
+            />
+          )}
 
-        {activeTab === "map" && (
-          <GeoMap
-            fires={fires}
-            filteredFires={filteredFires}
-            dateRange={dateRange}
-            setDateRange={setDateRange}
-            selectedFire={selectedFire}
-            selectIncident={selectIncident}
-            closeIncident={closeIncident}
-            assets={assets}
-            loadingAssets={loadingAssets}
-            assetError={assetError}
-            baseLayer={baseLayer}
-            setBaseLayer={setBaseLayer}
-            layers={layers}
-            setLayers={setLayers}
-            eventFilters={eventFilters}
-            setEventFilters={setEventFilters}
-            verification={verification}
-            setVerification={setVerification}
-            verifiedLabel={verifiedLabel}
-            verifyingEvent={verifyingEvent}
-            verificationMessage={verificationMessage}
-            verifySelectedEvent={verifySelectedEvent}
-            criticalCount={criticalCount}
-            highCount={highCount}
-            persistentCount={persistentCount}
-            helpers={helpers}
-            dataMode={dataMode}
-            setDataMode={(mode) => {
-              closeIncident();
-              setDataMode(mode);
-            }}
-            onOpenEvaluation={(eventId) => {
-              if (eventId) setTemporalEventId(eventId);
-              setActiveTab("evaluation");
-            }}
-            onOpenTemporal={(eventId) => {
-              if (eventId) setTemporalEventId(eventId);
-              setActiveTab("temporal");
-            }}
-          />
-        )}
+          {activeTab === "map" && (
+            <GeoMap
+              fires={fires}
+              filteredFires={filteredFires}
+              dateRange={dateRange}
+              setDateRange={setDateRange}
+              selectedFire={selectedFire}
+              selectIncident={selectIncident}
+              closeIncident={closeIncident}
+              assets={assets}
+              loadingAssets={loadingAssets}
+              assetError={assetError}
+              baseLayer={baseLayer}
+              setBaseLayer={setBaseLayer}
+              layers={layers}
+              setLayers={setLayers}
+              eventFilters={eventFilters}
+              setEventFilters={setEventFilters}
+              verification={verification}
+              setVerification={setVerification}
+              verifiedLabel={verifiedLabel}
+              alreadyVerified={verifiedEventIdSet.has(String(selectedFire?.event_id || "").toUpperCase())}
+              verifyingEvent={verifyingEvent}
+              verificationMessage={verificationMessage}
+              verifySelectedEvent={verifySelectedEvent}
+              criticalCount={criticalCount}
+              highCount={highCount}
+              persistentCount={persistentCount}
+              helpers={helpers}
+              dataMode={dataMode}
+              setDataMode={(mode) => {
+                closeIncident();
+                setDataMode(mode);
+              }}
+              onOpenEvaluation={(eventId) => {
+                if (eventId) setTemporalEventId(eventId);
+                setActiveTab("evaluation");
+              }}
+              onOpenTemporal={(eventId) => {
+                if (eventId) setTemporalEventId(eventId);
+                setActiveTab("temporal");
+              }}
+            />
+          )}
 
-        {activeTab === "temporal" && (
-          <TemporalExplorer
-            initialEventId={temporalEventId || selectedFire?.event_id || (dataMode === "india" ? "EVT-000111" : "EVT-000029")}
-            dataMode={dataMode}
-            onSelectObservation={handleSelectFromDashboard}
-            onOpenEvaluation={(eventId) => {
-              setTemporalEventId(eventId);
-              setActiveTab("evaluation");
-            }}
-          />
-        )}
+          {activeTab === "temporal" && (
+            <TemporalExplorer
+              initialEventId={temporalEventId || selectedFire?.event_id || (dataMode === "india" ? "EVT-000111" : "EVT-000029")}
+              dataMode={dataMode}
+              onSelectObservation={handleSelectFromDashboard}
+              onOpenEvaluation={(eventId) => {
+                setTemporalEventId(eventId);
+                setActiveTab("evaluation");
+              }}
+            />
+          )}
 
-        {activeTab === "evaluation" && (
-          <EventEvaluation
-            initialEventId={temporalEventId || selectedFire?.event_id || (dataMode === "india" ? "EVT-000111" : "EVT-000029")}
-            dataMode={dataMode}
-            onSelectEvent={(eventId) => {
-              if (eventId) setTemporalEventId(eventId);
-            }}
-            onOpenTemporal={(eventId) => {
-              if (eventId) setTemporalEventId(eventId);
-              setActiveTab("temporal");
-            }}
-            verifiedEvents={verifiedEvents}
-            onRefreshVerified={loadVerifiedEvents}
-          />
-        )}
+          {activeTab === "evaluation" && (
+            <EventEvaluation
+              initialEventId={temporalEventId || selectedFire?.event_id || (dataMode === "india" ? "EVT-000111" : "EVT-000029")}
+              dataMode={dataMode}
+              onSelectEvent={(eventId) => {
+                if (eventId) setTemporalEventId(eventId);
+              }}
+              onOpenTemporal={(eventId) => {
+                if (eventId) setTemporalEventId(eventId);
+                setActiveTab("temporal");
+              }}
+              verifiedEvents={verifiedEvents}
+              onRefreshVerified={loadVerifiedEvents}
+            />
+          )}
 
-        {activeTab === "history" && (
-          <HistoryView
-            initialEventId={temporalEventId}
-            dataMode={dataMode}
-          />
-        )}
+          {activeTab === "history" && (
+            <HistoryView
+              initialEventId={temporalEventId}
+              dataMode={dataMode}
+            />
+          )}
+        </Suspense>
       </div>
     </div>
   );

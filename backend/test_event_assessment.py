@@ -61,6 +61,11 @@ DETERMINISTIC_WEATHER = {
 }
 
 
+from isolated_backend import module_fixture
+
+setUpModule, tearDownModule = module_fixture(main_module)
+
+
 class TestEventAssessment(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

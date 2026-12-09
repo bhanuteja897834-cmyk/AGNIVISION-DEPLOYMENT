@@ -8,6 +8,7 @@ These fixtures NEVER appear in the production API or dashboard.
 
 import unittest
 from fastapi.testclient import TestClient
+import main
 from main import app
 from event_engine import (
     cluster_observations_into_events,
@@ -17,6 +18,11 @@ from event_engine import (
     EVENT_SPATIAL_RADIUS_KM,
     EVENT_TEMPORAL_GAP_HOURS,
 )
+
+
+from isolated_backend import module_fixture
+
+setUpModule, tearDownModule = module_fixture(main)
 
 
 class TestEventEngine(unittest.TestCase):

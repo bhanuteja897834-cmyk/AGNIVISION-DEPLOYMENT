@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect } from "react";
+import HumanVerificationPanel from "./HumanVerificationPanel.jsx";
 
 function num(value, fallback = 0) {
   const n = Number(value);
@@ -63,6 +64,11 @@ export default function IncidentInspectionDrawer({
   loadingAssets = false,
   assetError = false,
   onZoomFacility,
+  verifiedLabel,
+  alreadyVerified,
+  verifyingEvent,
+  verificationMessage,
+  onVerify,
   onOpenHistory,
   onOpenEvaluation
 }) {
@@ -583,6 +589,17 @@ export default function IncidentInspectionDrawer({
             </div>
           </section>
         )}
+        <HumanVerificationPanel
+          selectedFire={selectedFire}
+          assets={assets}
+          onVerify={onVerify}
+          verifying={verifyingEvent}
+          verifiedLabel={verifiedLabel}
+          verificationMessage={verificationMessage}
+          unavailableReason={!hasValidEventId
+            ? "Verification is available for observations linked to an event."
+            : alreadyVerified ? "This event is verified. Open Event Evaluation to update its saved decision." : ""}
+        />
       </div>
 
       {/* THERMAL HISTORY MODAL / POPUP (IF CLICKED) */}

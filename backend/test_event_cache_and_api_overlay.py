@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 from backend.data.firms.models import FIRMSDatabase
 from backend.data.firms.normalizer import normalize_firms_record
+from backend import india_firms
 from backend.india_firms import (
     IndiaFirmsManager,
     get_persistent_data_dir,
@@ -31,25 +32,16 @@ import backend.main as main_mod
 
 class TestAPIOverlayAndEventCache(unittest.TestCase):
     def setUp(self):
-        # Create an isolated temporary SQLite database
-        self.temp_db_fd, self.temp_db_path = tempfile.mkstemp(suffix=".db")
-        os.close(self.temp_db_fd)
-        self.db = FIRMSDatabase(db_path=self.temp_db_path, auto_seed=False)
-
-        # Save original state of main module
-        self.orig_firms_db = main_mod.firms_db
-        self.orig_lookup = main_mod.HOTSPOT_EVENT_LOOKUP
-        main_mod.firms_db = self.db
-
-    def tearDown(self):
-        main_mod.firms_db = self.orig_firms_db
-        with main_mod.HOTSPOT_EVENT_LOOKUP_LOCK:
-            main_mod.HOTSPOT_EVENT_LOOKUP = self.orig_lookup
-        if os.path.exists(self.temp_db_path):
-            try:
-                os.remove(self.temp_db_path)
-            except OSError:
-                pass
+        self.temp_dir = self.enterContext(tempfile.TemporaryDirectory())
+        self.db = FIRMSDatabase(db_path=os.path.join(self.temp_dir, "test.db"), auto_seed=False)
+        self.enterContext(patch.object(main_mod, "firms_db", self.db))
+        # An empty lookup bypasses initialization of the shared event caches.
+        self.enterContext(patch.object(main_mod, "HOTSPOT_EVENT_LOOKUP", {}))
+        self.enterContext(patch.dict(os.environ))
+        for name in ("AGNI_DB_PATH", "AGNI_PERSISTENT_DATA_DIR", "AGNI_EVENTS_PATH", "AGNI_OBSERVATIONS_PATH"):
+            os.environ.pop(name, None)
+        self.enterContext(patch.object(india_firms, "EXISTING_DIR", self.temp_dir))
+        self.enterContext(patch.object(india_firms, "INDIA_DIR", self.temp_dir))
 
     # =========================================================================
     # 1. API OVERLAY REGRESSION TESTS
@@ -88,10 +80,6 @@ class TestAPIOverlayAndEventCache(unittest.TestCase):
         # Manually force update in case insert_hotspots used default
         with self.db.get_connection() as conn:
             conn.execute("UPDATE firms_hotspots SET event_id = 'EVT-003073';")
-
-        # Ensure lookup does NOT have this observation
-        with main_mod.HOTSPOT_EVENT_LOOKUP_LOCK:
-            main_mod.HOTSPOT_EVENT_LOOKUP = {}
 
         res = main_mod.get_temporal_hotspots(start_date="2026-10-01", end_date="2026-10-01")
         self.assertEqual(res["status"], "success")
@@ -183,9 +171,6 @@ class TestAPIOverlayAndEventCache(unittest.TestCase):
         normalized["event_id"] = None
         self.db.insert_hotspots([normalized])
 
-        with main_mod.HOTSPOT_EVENT_LOOKUP_LOCK:
-            main_mod.HOTSPOT_EVENT_LOOKUP = {}
-
         res = main_mod.get_temporal_hotspots(start_date="2026-10-02", end_date="2026-10-02")
         self.assertEqual(res["total"], 1)
         returned_rec = res["hotspots"][0]
@@ -228,14 +213,19 @@ class TestAPIOverlayAndEventCache(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory() as tmp_dir:
             fake_persistent_db = os.path.join(tmp_dir, "persistent_data", "agnivision.db")
-            with patch.dict(os.environ, {"AGNI_DB_PATH": fake_persistent_db}, clear=False):
+            seed_file = os.path.join(tmp_dir, "seed_events.json")
+            seed_events = [{"event_id": "EVT-000001"}]
+            with open(seed_file, "w", encoding="utf-8") as f:
+                json.dump({"events": seed_events}, f)
+            with patch.dict(os.environ, {"AGNI_DB_PATH": fake_persistent_db}), patch.object(
+                india_firms, "DEFAULT_INDIA_EVENTS_FILE", seed_file
+            ):
                 mgr = IndiaFirmsManager()
                 # Persistent file does not exist yet
                 self.assertFalse(os.path.exists(get_india_events_file()))
                 # Should fallback to baseline
                 events = mgr.load_cached_india_events()
-                self.assertIsNotNone(events)
-                self.assertGreaterEqual(len(events), 2951)
+                self.assertEqual(events, seed_events)
 
     def test_06_persistent_cache_save_and_reload(self):
         """

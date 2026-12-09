@@ -7,6 +7,10 @@ __pycache__
 .pytest_cache
 scratch
 
+# Runtime configuration is provided by Compose or the deployment environment.
+**/.env
+**/.env.*
+
 # ML training datasets - not required at runtime
 backend/data/ml_training_v2/
 backend/data/ml_training_v3/
@@ -14,5 +18,10 @@ backend/data/ml_training_v3/
 # Large historical/raw datasets - only include processed baseline JSON, exclude raw CSVs
 backend/data/historical_firms/*.csv
 
-# Runtime database
+# Runtime data
 backend/data/agnivision.db
+backend/verified_events.json
+data/hotspots.db
+data/hotspots.db-wal
+data/hotspots.db-shm
+data/hotspots.db-journal

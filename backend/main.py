@@ -1,22 +1,27 @@
 import csv
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 import datetime
+from functools import partial
+from hashlib import sha256
 import io
 import json
 import logging
+import math
 import os
 import sys
 import threading
 import time
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 import requests
 
 # Ensure local backend modules are discoverable regardless of execution cwd
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-from typing import Optional
+from typing import Annotated, Optional
+from uuid import uuid4
 from geo_validation import validate_geographic_domain
 from event_engine import (
     cluster_observations_into_events,
@@ -24,7 +29,7 @@ from event_engine import (
     associate_fresh_firms_hotspots,
     build_event_object
 )
-from historical_baseline import historical_baseline_manager, get_historical_baseline_manager, HistoricalBaselineManager
+from historical_baseline import HistoricalBaselineManager, HistoricalBaselineUnavailable, get_historical_baseline_manager, historical_baseline_manager
 from anomaly_analysis import analyze_event_anomaly
 from evidence_fusion import fuse_event_evidence
 from classification_engine import classify_thermal_event
@@ -33,6 +38,19 @@ from weather_service import get_weather_for_location, enrich_observations_with_w
 from ml_model import ml_model_service
 from event_assessment import assess_event
 
+if __package__:
+    from .auth_dependencies import require_permission
+    from .supabase_auth import Principal
+    from .verification_storage import (
+        VerificationStorageUnavailable, read_verified_events, resolve_verification_path, write_verified_events,
+    )
+else:
+    from auth_dependencies import require_permission
+    from supabase_auth import Principal
+    from verification_storage import (
+        VerificationStorageUnavailable, read_verified_events, resolve_verification_path, write_verified_events,
+    )
+
 try:
     from data.firms import FIRMSDatabase, FIRMSIngestionService, FIRMSClient, DEFAULT_INDIA_BBOX, FIRMSAutoSyncScheduler, FIRMSSpatioTemporalClusteringService
 except ImportError:
@@ -40,11 +58,11 @@ except ImportError:
 
 # Load environment variables from backend/.env or current working directory
 ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
-load_dotenv(dotenv_path=ENV_FILE)
-
-firms_db = FIRMSDatabase(auto_seed=True)
-firms_ingestion_service = FIRMSIngestionService(db=firms_db)
-firms_sync_scheduler = FIRMSAutoSyncScheduler(ingestion_service=firms_ingestion_service)
+firms_db = None
+firms_ingestion_service = None
+firms_sync_scheduler = None
+_historical_preload_thread = None
+_lifespan_lock = threading.Lock()
 firms_clustering_service = FIRMSSpatioTemporalClusteringService()
 
 DEMO_EVENTS_CACHE = {
@@ -214,7 +232,9 @@ def _get_hotspot_event_lookup():
 def sync_fresh_firms_events(
     batch_size: int = 250,
     start_date: Optional[str] = None,
-    end_date: Optional[str] = None
+    end_date: Optional[str] = None,
+    *,
+    db: Optional[FIRMSDatabase] = None
 ) -> int:
     """
     BUG-01 Scalable Pipeline: Evaluates fresh unassociated NASA FIRMS satellite observations
@@ -224,6 +244,7 @@ def sync_fresh_firms_events(
     Supports optional start_date and end_date to target specific ingestion date ranges.
     """
     global HOTSPOT_EVENT_LOOKUP
+    db = firms_db if db is None else db
     _ensure_events_cache()
     with EVENTS_CACHE_LOCK:
         india_events = INDIA_EVENTS_CACHE.get("events")
@@ -241,7 +262,7 @@ def sync_fresh_firms_events(
             any_updated = False
 
             while True:
-                db_hotspots = firms_db.query_unassociated_hotspots(
+                db_hotspots = db.query_unassociated_hotspots(
                     limit=eff_batch_size,
                     start_date=start_date,
                     end_date=end_date,
@@ -290,7 +311,7 @@ def sync_fresh_firms_events(
                         id_updates.append((eid, hid))
 
                 if id_updates:
-                    firms_db.update_hotspot_event_ids(id_updates)
+                    db.update_hotspot_event_ids(id_updates)
                     total_id_updates += len(id_updates)
                     _MAINTENANCE_STATUS["total_id_updates"] = total_id_updates
 
@@ -324,8 +345,6 @@ def sync_fresh_firms_events(
             raise
 
 
-# Connect automatic sync scheduler post-sync hook to the event association pipeline
-firms_sync_scheduler.post_sync_hook = sync_fresh_firms_events
 
 
 def find_event(clean_id: str, mode: Optional[str] = None) -> Optional[dict]:
@@ -419,7 +438,20 @@ def sanitize_log(message: str, key: str = "") -> str:
 # FASTAPI APP & CORS
 # =========================================================
 
-app = FastAPI(title="AGNIVISION-GIS Backend")
+@asynccontextmanager
+async def lifespan(application):
+    if not _lifespan_lock.acquire(blocking=False):
+        raise RuntimeError("Backend lifespan is already active or did not shut down cleanly.")
+    try:
+        startup_services()
+        yield
+    finally:
+        # Only allow a new lifespan to replace the bindings after cleanup succeeds.
+        shutdown_services()
+        _lifespan_lock.release()
+
+
+app = FastAPI(title="AGNIVISION-GIS Backend", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -538,7 +570,10 @@ def run_database_maintenance_job(
         _MAINTENANCE_LOCK.release()
 
 
-@app.post("/api/v1/maintenance/backfill")
+@app.post(
+    "/api/v1/maintenance/backfill",
+    dependencies=[Depends(require_permission("maintenance:backfill", require_aal2=True))],
+)
 def trigger_database_maintenance(payload: Optional[dict] = None):
     """
     On-demand maintenance endpoint to trigger bounded, batched state and event backfill
@@ -579,19 +614,13 @@ def trigger_database_maintenance(payload: Optional[dict] = None):
     return {"status": "started", "message": f"Maintenance job initiated in background with batch_size={batch_size}{date_info}"}
 
 
-@app.get("/api/v1/maintenance/status")
+@app.get(
+    "/api/v1/maintenance/status",
+    dependencies=[Depends(require_permission("maintenance:read"))],
+)
 def get_maintenance_status():
     """Returns the current status of background database maintenance."""
     return {"status": "success", "maintenance": _MAINTENANCE_STATUS}
-
-
-@app.on_event("startup")
-def startup_backfill_and_sync():
-    """
-    Server startup: keeps boot instant so health probes respond immediately.
-    Maintenance can be initiated on-demand via POST /api/v1/maintenance/backfill.
-    """
-    logger.info("[STARTUP] Server started successfully. Port bound and ready for health checks.")
 
 
 # =========================================================
@@ -713,10 +742,11 @@ def home():
 # HUMAN VERIFICATION / TRAINING DATASET
 # =========================================================
 
-VERIFICATION_FILE = os.path.join(
+DEFAULT_VERIFICATION_FILE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
     "verified_events.json"
 )
+VERIFICATION_FILE = DEFAULT_VERIFICATION_FILE
 
 VERIFICATION_LOCK = threading.Lock()
 
@@ -729,72 +759,185 @@ VERIFICATION_LABELS = {
 }
 
 
-def load_verified_events():
-    if not os.path.exists(VERIFICATION_FILE):
-        return []
+VERIFIED_EVENTS = []
 
-    try:
-        with open(VERIFICATION_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, list):
-            return []
-        # Normalize records so event_id, verified, notes, and ai_snapshot metadata are safely accessible
-        for rec in data:
-            if isinstance(rec, dict):
-                rec["event_id"] = rec.get("event_id") or rec.get("features", {}).get("event_id")
-                rec["verified"] = True
-                if "notes" not in rec:
-                    rec["notes"] = rec.get("features", {}).get("analyst_notes") or ""
-                if "ai_snapshot" not in rec:
-                    rec["ai_snapshot"] = None
-                if "ai_snapshot_available" not in rec:
-                    rec["ai_snapshot_available"] = bool(rec.get("ai_snapshot"))
-                if "feature_vector_available" not in rec:
-                    rec["feature_vector_available"] = bool(
-                        rec.get("ai_snapshot", {}) and rec["ai_snapshot"].get("features_used") and len(rec["ai_snapshot"]["features_used"]) == 13
-                    ) if rec.get("ai_snapshot") else False
-        return data
-    except Exception as e:
-        logger.warning(f"[VERIFY] Dataset load skipped: {e}")
-        return []
+
+def load_verified_events():
+    return read_verified_events(VERIFICATION_FILE)
+
+
+def _disable_verification_store(error):
+    global VERIFIED_EVENTS
+    VERIFIED_EVENTS = None
+    logger.error("[VERIFY] %s Restore a valid dataset and restart the backend.", error)
+
+
+def _verification_unavailable_error():
+    return HTTPException(
+        status_code=503,
+        detail={"code": "verification_store_unavailable", "message": "Verification storage is unavailable."},
+    )
+
+
+def _require_verification_store():
+    if (
+        VERIFIED_EVENTS is not None
+        and os.environ.get("RAILWAY_SERVICE_ID")
+        and not os.path.isfile(VERIFICATION_FILE)
+    ):
+        _disable_verification_store("The Railway verification file is missing or inaccessible.")
+    if VERIFIED_EVENTS is None:
+        raise _verification_unavailable_error()
+    return VERIFIED_EVENTS
+
+
+def _initialize_verification_store():
+    global VERIFIED_EVENTS, VERIFICATION_FILE
+    with VERIFICATION_LOCK:
+        try:
+            VERIFICATION_FILE = resolve_verification_path(DEFAULT_VERIFICATION_FILE)
+            VERIFIED_EVENTS = load_verified_events()
+        except VerificationStorageUnavailable as exc:
+            _disable_verification_store(exc)
 
 
 def save_verified_events(events):
-    temp_file = VERIFICATION_FILE + ".tmp"
-    with open(temp_file, "w", encoding="utf-8") as f:
-        json.dump(events, f, indent=2)
-    os.replace(temp_file, VERIFICATION_FILE)
+    _require_verification_store()
+    try:
+        write_verified_events(VERIFICATION_FILE, events)
+    except VerificationStorageUnavailable as exc:
+        _disable_verification_store(exc)
+        raise _verification_unavailable_error() from exc
 
 
-VERIFIED_EVENTS = load_verified_events()
+def _verification_revision(record):
+    if record.get("revision"):
+        return record["revision"]
+    # Old JSON records remain readable without rewriting the dataset on startup.
+    serialized = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _verification_event_id(record):
+    return record.get("event_id") or (record.get("features") or {}).get("event_id")
+
+
+def _verification_write_index(event_id, latitude, longitude, acq_date, acq_time):
+    records = _require_verification_store()
+    # An exact event ID wins over any historical coordinate-only match.
+    if event_id:
+        for index, record in enumerate(records):
+            existing_id = _verification_event_id(record)
+            if existing_id and existing_id.strip().upper() == event_id:
+                return index
+
+    for index, record in enumerate(records):
+        if event_id and _verification_event_id(record):
+            continue
+        event = record.get("event") or {}
+        old_lat = _verification_coordinate(event.get("latitude"), 90)
+        old_lon = _verification_coordinate(event.get("longitude"), 180)
+        if (
+            old_lat is not None and old_lon is not None
+            and abs(old_lat - latitude) < 0.0001
+            and abs(old_lon - longitude) < 0.0001
+            and event.get("acq_date") == acq_date
+            and event.get("acq_time") == acq_time
+        ):
+            return index
+    return -1
+
+
+def _check_verification_precondition(expected_revision, index):
+    records = _require_verification_store()
+    current = records[index] if index != -1 else None
+    if current is None and expected_revision is None:
+        return
+    if current is not None and expected_revision == _verification_revision(current):
+        return
+    if current is None:
+        reason = "missing"
+        message = "The saved decision could no longer be matched. Reload it before continuing."
+    elif expected_revision is None:
+        reason = "already_exists"
+        message = "Another analyst has already saved a decision for this event. Reload the saved decision."
+    else:
+        reason = "stale"
+        message = "Another analyst changed this decision. Reload the saved decision before editing."
+    raise HTTPException(
+        status_code=409,
+        detail={"code": "verification_conflict", "reason": reason, "message": message},
+    )
+
+
+def _verification_text(value):
+    return value if isinstance(value, str) else None
+
+
+def _verification_coordinate(value, maximum):
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        coordinate = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return coordinate if math.isfinite(coordinate) and abs(coordinate) <= maximum else None
+
+
+def _public_review_fields(record):
+    return {
+        "label": _verification_text(record.get("label")),
+        "verified_at": _verification_text(record.get("verified_at")),
+        "updated_at": _verification_text(record.get("updated_at")),
+    }
+
+
+def _public_verification_summary(record):
+    event = record.get("event")
+    if not isinstance(event, dict):
+        event = {}
+    features = record.get("features")
+    legacy_id = features.get("event_id") if isinstance(features, dict) else None
+    acquisition_time = event.get("acq_time")
+    if type(acquisition_time) is int:
+        acquisition_time = str(acquisition_time)
+
+    return {
+        "event_id": (
+            _verification_text(record.get("event_id"))
+            or _verification_text(legacy_id)
+            or _verification_text(event.get("event_id"))
+        ),
+        "verified": True,
+        **_public_review_fields(record),
+        "event": {
+            "latitude": _verification_coordinate(event.get("latitude", record.get("lat")), 90),
+            "longitude": _verification_coordinate(event.get("longitude", record.get("lon")), 180),
+            "acq_date": _verification_text(event.get("acq_date")),
+            "acq_time": _verification_text(acquisition_time),
+        },
+    }
 
 
 @app.get("/verified-events")
 def get_verified_events():
+    """List the public summaries for human-verified thermal events."""
     with VERIFICATION_LOCK:
-        events = list(VERIFIED_EVENTS)
+        events = [_public_verification_summary(record) for record in _require_verification_store()]
 
-    ai_count = sum(1 for e in events if e.get("ai_snapshot_available") is True)
-    fv_count = sum(1 for e in events if e.get("feature_vector_available") is True)
-
-    return {
-        "ok": True,
-        "count": len(events),
-        "ai_snapshots_count": ai_count,
-        "feature_vectors_count": fv_count,
-        "events": events
-    }
+    return {"ok": True, "count": len(events), "events": events}
 
 
-@app.get("/verified-events/dataset")
-def get_verified_dataset():
+@app.get("/verified-events/dataset", dependencies=[Depends(require_permission("verification:read"))])
+def get_verified_dataset(response: Response):
     """
     Step 5: Dedicated read-only ground-truth dataset endpoint for future model evaluation.
     Does NOT train or modify records.
     Segregates records with complete AI snapshots vs historical/incomplete records.
     """
+    response.headers["Cache-Control"] = "private, no-store"
     with VERIFICATION_LOCK:
-        records = [dict(r) for r in VERIFIED_EVENTS]
+        records = [dict(r, revision=_verification_revision(r)) for r in _require_verification_store()]
 
     total = len(records)
     complete_ai = [r for r in records if r.get("ai_snapshot_available") is True]
@@ -821,7 +964,14 @@ def get_verified_dataset():
 
 
 @app.post("/verify-event")
-def verify_event(payload: dict):
+def verify_event(
+    payload: dict,
+    response: Response,
+    principal: Annotated[Principal, Depends(require_permission("verification:write"))],
+):
+    with VERIFICATION_LOCK:
+        _require_verification_store()
+
     if not isinstance(payload, dict):
         raise HTTPException(
             status_code=400,
@@ -893,6 +1043,24 @@ def verify_event(payload: dict):
             status_code=400,
             detail="features must be an object"
         )
+
+    if "expected_revision" not in payload:
+        raise HTTPException(
+            status_code=428,
+            detail={"code": "verification_precondition_required",
+                    "message": "Send expected_revision as null for a new decision or the saved revision for an edit."},
+        )
+    expected_revision = payload["expected_revision"]
+    if expected_revision is not None and (
+        not isinstance(expected_revision, str) or not expected_revision or len(expected_revision) > 64
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "invalid_verification_revision", "message": "Invalid verification revision."},
+        )
+    write_key = (clean_id, latitude, longitude, payload.get("acq_date"), payload.get("acq_time"))
+    with VERIFICATION_LOCK:
+        _check_verification_precondition(expected_revision, _verification_write_index(*write_key))
 
     # Clean free-text notes
     notes = str(payload.get("notes") or features.get("analyst_notes") or "").strip()[:2000]
@@ -984,27 +1152,16 @@ def verify_event(payload: dict):
             }
 
     with VERIFICATION_LOCK:
-        replaced_index = -1
-        for index, existing in enumerate(VERIFIED_EVENTS):
-            ex_eid = existing.get("event_id") or existing.get("features", {}).get("event_id")
-            if clean_id and ex_eid and ex_eid.strip().upper() == clean_id:
-                replaced_index = index
-                break
-            if not clean_id or not ex_eid:
-                old_event = existing.get("event", {})
-                if (
-                    abs(float(old_event.get("latitude", 999)) - latitude) < 0.0001
-                    and abs(float(old_event.get("longitude", 999)) - longitude) < 0.0001
-                    and old_event.get("acq_date") == payload.get("acq_date")
-                    and old_event.get("acq_time") == payload.get("acq_time")
-                ):
-                    replaced_index = index
-                    break
+        replaced_index = _verification_write_index(*write_key)
+        _check_verification_precondition(expected_revision, replaced_index)
+        revision = uuid4().hex
+        next_records = list(VERIFIED_EVENTS)
 
         if replaced_index != -1:
             old_rec = VERIFIED_EVENTS[replaced_index]
             record = {
                 "event_id": clean_id or old_rec.get("event_id"),
+                "revision": revision,
                 "label": label,
                 "verified": True,
                 "verified_at": old_rec.get("verified_at") or now_iso,
@@ -1024,11 +1181,12 @@ def verify_event(payload: dict):
                 },
                 "features": features
             }
-            VERIFIED_EVENTS[replaced_index] = record
+            next_records[replaced_index] = record
             replaced = True
         else:
             record = {
                 "event_id": clean_id,
+                "revision": revision,
                 "label": label,
                 "verified": True,
                 "verified_at": now_iso,
@@ -1048,31 +1206,31 @@ def verify_event(payload: dict):
                 },
                 "features": features
             }
-            VERIFIED_EVENTS.append(record)
+            next_records.append(record)
             replaced = False
 
-        save_verified_events(VERIFIED_EVENTS)
-        dataset_count = len(VERIFIED_EVENTS)
+        save_verified_events(next_records)
+        VERIFIED_EVENTS[:] = next_records
+        dataset_count = len(next_records)
 
+    response.headers["Cache-Control"] = "private, no-store"
     return {
         "ok": True,
         "status": "VERIFIED",
         "event_id": clean_id,
         "label": label,
         "replaced_existing": replaced,
+        "revision": revision,
         "dataset_count": dataset_count,
-        "record": record,
+        "record": record if "verification:read" in principal.permissions else _public_verification_summary(record),
         "saved_to": "verified_events.json"
     }
 
 
-@app.get("/events/{event_id}/verification")
-def get_event_verification(event_id: str, mode: Optional[str] = None):
-    """
-    Step 9: Human Verification State
-    Returns the current human verification status and audit record
-    for a specific persistent thermal event.
-    """
+def _find_event_verification(event_id: str, mode: Optional[str]):
+    with VERIFICATION_LOCK:
+        _require_verification_store()
+
     clean_id = event_id.strip().upper()
     target_event = find_event(clean_id, mode=mode)
     if not target_event:
@@ -1082,13 +1240,15 @@ def get_event_verification(event_id: str, mode: Optional[str] = None):
         )
 
     with VERIFICATION_LOCK:
+        records = _require_verification_store()
+        for rec in records:
+            record_id = _verification_event_id(rec)
+            if record_id and record_id.strip().upper() == clean_id:
+                return clean_id, rec
+
         matching_rec = None
-        for rec in VERIFIED_EVENTS:
-            r_eid = rec.get("event_id") or rec.get("features", {}).get("event_id")
-            if r_eid and r_eid.strip().upper() == clean_id:
-                matching_rec = rec
-                break
-            if not r_eid:
+        for rec in records:
+            if not _verification_event_id(rec):
                 c = target_event.get("centroid") or {}
                 e_lat = rec.get("event", {}).get("latitude")
                 e_lon = rec.get("event", {}).get("longitude")
@@ -1097,36 +1257,44 @@ def get_event_verification(event_id: str, mode: Optional[str] = None):
                         matching_rec = rec
                         break
 
-    if matching_rec:
-        return {
-            "event_id": clean_id,
-            "status": "VERIFIED",
-            "verified": True,
-            "label": matching_rec.get("label"),
-            "verified_at": matching_rec.get("verified_at"),
-            "updated_at": matching_rec.get("updated_at"),
-            "notes": matching_rec.get("notes") or matching_rec.get("features", {}).get("analyst_notes") or "",
-            "system_classification_at_review": matching_rec.get("system_classification_at_review"),
-            "ai_snapshot": matching_rec.get("ai_snapshot"),
-            "ai_snapshot_available": matching_rec.get("ai_snapshot_available", False),
-            "feature_vector_available": matching_rec.get("feature_vector_available", False),
-            "record": matching_rec
-        }
-    else:
-        return {
-            "event_id": clean_id,
-            "status": "UNVERIFIED",
-            "verified": False,
-            "label": None,
-            "verified_at": None,
-            "updated_at": None,
-            "notes": "",
-            "system_classification_at_review": None,
-            "ai_snapshot": None,
-            "ai_snapshot_available": False,
-            "feature_vector_available": False,
-            "record": None
-        }
+    return clean_id, matching_rec
+
+
+def _public_verification_status(event_id, record):
+    verified = record is not None
+    return {
+        "event_id": event_id,
+        "status": "VERIFIED" if verified else "UNVERIFIED",
+        "verified": verified,
+        **_public_review_fields(record if verified else {}),
+    }
+
+
+@app.get("/events/{event_id}/verification")
+def get_event_verification(event_id: str, mode: Optional[str] = None):
+    """Return public verification status, label, and timestamps for one event."""
+    clean_id, record = _find_event_verification(event_id, mode)
+    return _public_verification_status(clean_id, record)
+
+
+@app.get("/events/{event_id}/verification/details", dependencies=[Depends(require_permission("verification:read"))])
+def get_event_verification_details(event_id: str, response: Response, mode: Optional[str] = None):
+    """Read a single analyst audit record, including review notes and the saved AI snapshot."""
+    clean_id, record = _find_event_verification(event_id, mode)
+    response.headers["Cache-Control"] = "private, no-store"
+    fields = record if record is not None else {}
+    features = fields.get("features")
+    legacy_notes = features.get("analyst_notes") if isinstance(features, dict) else None
+    return {
+        **_public_verification_status(clean_id, record),
+        "revision": _verification_revision(record) if record is not None else None,
+        "notes": fields.get("notes") or legacy_notes or "",
+        "system_classification_at_review": fields.get("system_classification_at_review"),
+        "ai_snapshot": fields.get("ai_snapshot"),
+        "ai_snapshot_available": fields.get("ai_snapshot_available", False),
+        "feature_vector_available": fields.get("feature_vector_available", False),
+        "record": record,
+    }
 
 
 # =========================================================
@@ -1868,7 +2036,7 @@ ASSET_CACHE_FILE = os.path.join(
 
 ASSET_CACHE_LOCK = threading.Lock()
 ASSET_INFLIGHT = set()
-ASSET_EXECUTOR = ThreadPoolExecutor(max_workers=2)
+ASSET_EXECUTOR = None
 
 
 def empty_asset_counts():
@@ -1922,7 +2090,6 @@ def save_asset_cache():
         logger.warning(f"[ASSETS] Cache save skipped: {e}")
 
 
-load_asset_cache()
 
 
 def build_asset_query(lat, lon, radius):
@@ -2276,53 +2443,77 @@ def get_assets(
 # =========================================================
 
 def _ensure_historical_baseline(mgr: Optional[HistoricalBaselineManager] = None):
-    """Ensure the historical baseline is loaded, fetching on-demand if necessary."""
+    """Try the local cache before fetching. The manager records unavailable data."""
     target_mgr = mgr or historical_baseline_manager
     if not target_mgr.is_loaded:
-        map_key = get_firms_map_key()
-        if not map_key:
-            raise HTTPException(
-                status_code=500,
-                detail="FIRMS_MAP_KEY is missing or not configured on the server. Please set FIRMS_MAP_KEY in backend/.env"
-            )
         try:
-            target_mgr.load_or_fetch(map_key)
-        except Exception as e:
-            safe_err = sanitize_log(str(e))
-            logger.error(f"[HISTORICAL] Error loading historical baseline: {safe_err}")
-            raise HTTPException(
-                status_code=502,
-                detail=f"Failed to retrieve NASA FIRMS historical baseline: {safe_err}"
-            )
+            target_mgr.load_or_fetch(get_firms_map_key())
+        except HistoricalBaselineUnavailable:
+            pass
 
 
-@app.on_event("startup")
+def initialize_services(db: FIRMSDatabase):
+    """Bind the API, ingestion service, and scheduler to the same database."""
+    global firms_db, firms_ingestion_service, firms_sync_scheduler
+    firms_db = db
+    firms_ingestion_service = FIRMSIngestionService(db=db)
+    firms_sync_scheduler = FIRMSAutoSyncScheduler(ingestion_service=firms_ingestion_service)
+    firms_sync_scheduler.post_sync_hook = partial(sync_fresh_firms_events, db=db)
+    _initialize_verification_store()
+    load_asset_cache()
+
+
 def startup_services():
     """Start background services on server startup."""
-    # 1. Preload historical baseline in background if MAP_KEY is present
-    map_key = get_firms_map_key()
-    if map_key:
-        def _bg_load():
-            try:
-                historical_baseline_manager.load_or_fetch(map_key)
-            except Exception as e:
-                logger.warning(f"[HISTORICAL] Background baseline preload warning: {sanitize_log(str(e))}")
-        threading.Thread(target=_bg_load, daemon=True).start()
+    global ASSET_EXECUTOR, _historical_preload_thread
+    load_dotenv(dotenv_path=ENV_FILE)
+    if os.environ.get("WEB_CONCURRENCY", "1").strip() != "1":
+        raise RuntimeError("Verification storage requires WEB_CONCURRENCY=1 and one backend replica.")
+    initialize_services(FIRMSDatabase(auto_seed=True))
+    ASSET_EXECUTOR = ThreadPoolExecutor(max_workers=2)
 
-    # 2. Start NASA FIRMS periodic automatic synchronization scheduler (Stage 2C)
     try:
         firms_sync_scheduler.start()
     except Exception as e:
         logger.error(f"[FIRMS_SYNC] Failed to start automatic sync scheduler: {e}")
 
+    map_key = get_firms_map_key()
+    if map_key:
+        baseline_manager = historical_baseline_manager
 
-@app.on_event("shutdown")
+        def _bg_load():
+            try:
+                baseline_manager.load_or_fetch(map_key)
+            except Exception as e:
+                logger.warning(f"[HISTORICAL] Background baseline preload warning: {sanitize_log(str(e), map_key)}")
+
+        _historical_preload_thread = threading.Thread(
+            target=_bg_load, name="agnivision-historical-preload", daemon=True
+        )
+        _historical_preload_thread.start()
+
+
 def shutdown_services():
-    """Cleanly terminate background scheduler on server shutdown."""
+    """Drain owned workers before releasing services, even after partial startup."""
+    global firms_db, firms_ingestion_service, firms_sync_scheduler
+    global ASSET_EXECUTOR, _historical_preload_thread
     try:
-        firms_sync_scheduler.stop()
-    except Exception as e:
-        logger.warning(f"[FIRMS_SYNC] Error stopping scheduler during shutdown: {e}")
+        if firms_sync_scheduler is not None:
+            firms_sync_scheduler.stop()
+            firms_sync_scheduler = None
+    finally:
+        try:
+            if _historical_preload_thread is not None:
+                if _historical_preload_thread.is_alive():
+                    _historical_preload_thread.join()
+                _historical_preload_thread = None
+        finally:
+            if ASSET_EXECUTOR is not None:
+                ASSET_EXECUTOR.shutdown(wait=True, cancel_futures=True)
+                ASSET_EXECUTOR = None
+
+    firms_ingestion_service = None
+    firms_db = None
 
 
 @app.get("/historical-baseline/summary")
@@ -2349,13 +2540,7 @@ def get_historical_baseline_grid(mode: Optional[str] = None):
 @app.get("/historical-baseline/status")
 def get_historical_baseline_status(mode: Optional[str] = None):
     mgr = get_historical_baseline_manager(mode)
-    if not mgr.is_loaded:
-        map_key = get_firms_map_key()
-        if map_key:
-            try:
-                mgr.load_or_fetch(map_key)
-            except Exception as e:
-                logger.warning(f"[HISTORICAL] Status check could not initialize baseline: {sanitize_log(str(e))}")
+    _ensure_historical_baseline(mgr)
     return mgr.get_status()
 
 
@@ -2575,7 +2760,10 @@ def get_temporal_hotspots_sync_status():
     return firms_sync_scheduler.get_status()
 
 
-@app.post("/api/v1/hotspots/sync")
+@app.post(
+    "/api/v1/hotspots/sync",
+    dependencies=[Depends(require_permission("firms:sync", require_aal2=True))],
+)
 def sync_temporal_hotspots(payload: Optional[dict] = None):
     """
     Triggers an on-demand synchronization of NASA FIRMS observations into SQLite.
@@ -2633,4 +2821,4 @@ def get_temporal_hotspots_stats():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8001)
+    uvicorn.run(app, host="0.0.0.0", port=8001, workers=1)

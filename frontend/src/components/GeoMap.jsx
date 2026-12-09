@@ -184,10 +184,11 @@ export default function GeoMap({
   setEventFilters,
   verification,
   setVerification,
-  _verifiedLabel,
-  _verifyingEvent,
-  _verificationMessage,
-  _verifySelectedEvent,
+  verifiedLabel,
+  alreadyVerified,
+  verifyingEvent,
+  verificationMessage,
+  verifySelectedEvent,
   criticalCount,
   highCount,
   persistentCount,
@@ -1211,6 +1212,11 @@ export default function GeoMap({
           loadingAssets={loadingAssets}
           assetError={assetError}
           onZoomFacility={handleZoomFacility}
+          verifiedLabel={verifiedLabel}
+          alreadyVerified={alreadyVerified}
+          verifyingEvent={verifyingEvent}
+          verificationMessage={verificationMessage}
+          onVerify={verifySelectedEvent}
           onOpenHistory={(eventId) => {
             if (onOpenTemporal) {
               onOpenTemporal(eventId || selectedFire?.event_id);

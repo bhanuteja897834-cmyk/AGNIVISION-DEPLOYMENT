@@ -8,109 +8,14 @@ const LABEL_BADGES = {
   UNKNOWN: { icon: "❔", label: "Unknown", color: "#64748b", bg: "#f8fafc" }
 };
 
-function getEventId(item) {
-  return item?.event_id || item?.features?.event_id || item?.event?.event_id || null;
-}
+function getAcquisitionDisplay(event) {
+  if (!event.acq_date) return null;
 
-function getFrpDisplay(item) {
-  const features = item?.features || {};
-  const thermal = item?.ai_snapshot?.evidence?.thermal || {};
-
-  const candidates = [
-    features.frp_avg,
-    features.mean_frp_mw,
-    features.frp,
-    thermal.mean_frp_mw,
-    thermal.max_frp_mw
-  ];
-
-  for (const val of candidates) {
-    if (val !== null && val !== undefined && val !== "") {
-      const n = Number(val);
-      if (Number.isFinite(n)) {
-        return `${n.toFixed(2)} MW`;
-      }
-    }
-  }
-  return "N/A";
-}
-
-function getBrightnessDisplay(item) {
-  const features = item?.features || {};
-  const thermal = item?.ai_snapshot?.evidence?.thermal || {};
-
-  const candidates = [
-    features.brightness_avg,
-    features.mean_brightness_k,
-    features.brightness,
-    thermal.mean_brightness_k,
-    thermal.max_brightness_k
-  ];
-
-  for (const val of candidates) {
-    if (val !== null && val !== undefined && val !== "") {
-      const n = Number(val);
-      if (Number.isFinite(n)) {
-        return `${n.toFixed(1)} K`;
-      }
-    }
-  }
-  return "N/A";
-}
-
-function getBuildingsDisplay(item) {
-  const features = item?.features || {};
-  const osm = item?.ai_snapshot?.evidence?.osm_context || {};
-
-  if (features.buildings_5km !== undefined && features.buildings_5km !== null) {
-    return String(features.buildings_5km);
-  }
-  if (osm.total_infrastructure_count !== undefined && osm.total_infrastructure_count !== null) {
-    return String(osm.total_infrastructure_count);
-  }
-  return "0";
-}
-
-function getTemporalDisplay(item) {
-  const event = item?.event || {};
-  const features = item?.features || {};
-  const temporal = item?.ai_snapshot?.evidence?.temporal || {};
-  const thermal = item?.ai_snapshot?.evidence?.thermal || {};
-
-  // 1. If discrete acquisition date is available
-  if (event.acq_date) {
-    const timeStr = event.acq_time ? String(event.acq_time).trim().padStart(4, "0") : null;
-    const formattedTime = timeStr && timeStr.length >= 4 ? `${timeStr.slice(0, 2)}:${timeStr.slice(2, 4)} UTC` : "";
-    return `Acquired: ${event.acq_date}${formattedTime ? ` · ${formattedTime}` : ""} (${event.source || "NASA FIRMS"})`;
-  }
-
-  // 2. If multi-day persistence / cluster information is available
-  const persistenceDays = features.persistence_days || temporal.persistence_days || temporal.distinct_days;
-  const obsCount = features.observation_count || thermal.observation_count;
-  const durationHours = temporal.duration_hours;
-
-  if (persistenceDays && persistenceDays > 1) {
-    const obsLabel = obsCount ? ` (${obsCount} obs)` : "";
-    const durLabel = durationHours && durationHours > 0 ? ` · ${Number(durationHours).toFixed(1)}h` : "";
-    return `Persistent Event · ${persistenceDays} days${obsLabel}${durLabel}`;
-  }
-
-  if (obsCount && obsCount > 1) {
-    return `Clustered Event · ${obsCount} observations (1 day)`;
-  }
-
-  if (obsCount === 1 || persistenceDays === 1) {
-    return `Single-day Event · 1 observation`;
-  }
-
-  // 3. Fallback to review date if available
-  if (item?.verified_at) {
-    const d = new Date(item.verified_at);
-    const dStr = isNaN(d.getTime()) ? String(item.verified_at) : d.toLocaleDateString();
-    return `Reviewed Event · ${dStr} (${event.source || "NASA FIRMS"})`;
-  }
-
-  return "Observation Context Unavailable";
+  const rawTime = event.acq_time?.trim() || "";
+  const time = /^\d{1,4}$/.test(rawTime) ? rawTime.padStart(4, "0") : null;
+  return time
+    ? `Acquired ${event.acq_date} at ${time.slice(0, 2)}:${time.slice(2, 4)} UTC`
+    : `Acquired ${event.acq_date}`;
 }
 
 export default function VerificationSummary({
@@ -124,7 +29,7 @@ export default function VerificationSummary({
         <div>
           <h3>Human Verification</h3>
           <p className="panel-subtitle">
-            Analyst-verified classifications collected via /verify-event for operational auditability
+            Public summaries of analyst-verified events
           </p>
         </div>
         <span className="source-pill">Verified Analyst Records</span>
@@ -133,7 +38,7 @@ export default function VerificationSummary({
       <div className="verification-explanation-banner">
         <span className="banner-icon">ℹ</span>
         <p>
-          These records represent manual human classifications. They are <strong>not</strong> model predictions or automated AI outputs.
+          The labels show the analyst’s recorded classification.
         </p>
       </div>
 
@@ -141,7 +46,7 @@ export default function VerificationSummary({
         <div className="panel-empty-state">Loading verification records…</div>
       ) : verifiedEvents.length === 0 ? (
         <div className="panel-empty-state">
-          No human-verified events in dataset yet. Operators can verify events using the Incident Inspection panel.
+          No human-verified events are available yet.
         </div>
       ) : (
         <div className="table-responsive">
@@ -151,7 +56,6 @@ export default function VerificationSummary({
                 <th>Observation / Event</th>
                 <th>Human Label</th>
                 <th>Review Date</th>
-                <th>Context Features</th>
                 <th>Action</th>
               </tr>
             </thead>
@@ -160,15 +64,10 @@ export default function VerificationSummary({
                 const event = item?.event || {};
                 const label = item?.label || "UNKNOWN";
                 const badge = LABEL_BADGES[label] || LABEL_BADGES.UNKNOWN;
-                const lat = Number(event?.latitude);
-                const lon = Number(event?.longitude);
-
-                const eventId = getEventId(item);
-                const stateName = item?.features?.state || item?.ai_snapshot?.evidence?.geographic?.state || null;
-                const temporalDisplay = getTemporalDisplay(item);
-                const frpDisplay = getFrpDisplay(item);
-                const brightnessDisplay = getBrightnessDisplay(item);
-                const buildingsDisplay = getBuildingsDisplay(item);
+                const lat = event.latitude;
+                const lon = event.longitude;
+                const eventId = item?.event_id;
+                const acquisitionDisplay = getAcquisitionDisplay(event);
 
                 return (
                   <tr key={`verified-${index}-${event?.latitude}-${event?.longitude}-${item?.verified_at}`}>
@@ -184,19 +83,16 @@ export default function VerificationSummary({
                               Discrete Observation
                             </span>
                           )}
-                          {stateName && (
-                            <span style={{ fontSize: "10px", color: "#475569", background: "#f1f5f9", padding: "1px 5px", borderRadius: "4px", fontWeight: "600" }}>
-                              {stateName}
-                            </span>
-                          )}
                         </div>
                         <div style={{ fontSize: "12px", color: "#334155" }}>
                           {Number.isFinite(lat) ? lat.toFixed(5) : "—"},{" "}
                           {Number.isFinite(lon) ? lon.toFixed(5) : "—"}
                         </div>
-                        <small style={{ color: "#64748b", marginTop: "2px", display: "block" }}>
-                          {temporalDisplay}
-                        </small>
+                        {acquisitionDisplay && (
+                          <small style={{ color: "#64748b", marginTop: "2px", display: "block" }}>
+                            {acquisitionDisplay}
+                          </small>
+                        )}
                       </div>
                     </td>
                     <td>
@@ -217,15 +113,6 @@ export default function VerificationSummary({
                           ? new Date(item.verified_at).toLocaleString()
                           : "Unknown"}
                       </span>
-                    </td>
-                    <td>
-                      <div className="features-preview">
-                        <span>FRP: {frpDisplay}</span>
-                        <span>•</span>
-                        <span>Bright: {brightnessDisplay}</span>
-                        <span>•</span>
-                        <span>Buildings (5km): {buildingsDisplay}</span>
-                      </div>
                     </td>
                     <td>
                       {Number.isFinite(lat) && Number.isFinite(lon) && onInspectCoordinates && (

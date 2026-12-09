@@ -21,6 +21,11 @@ from anomaly_analysis import (
 import main
 
 
+from isolated_backend import module_fixture
+
+setUpModule, tearDownModule = module_fixture(main)
+
+
 class TestAnomalyAnalysis(unittest.TestCase):
 
     def setUp(self):

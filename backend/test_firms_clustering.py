@@ -24,6 +24,11 @@ except ImportError:
     import main as main_module
 
 
+from isolated_backend import module_fixture
+
+setUpModule, tearDownModule = module_fixture(main_module)
+
+
 class TestFIRMSSpatioTemporalClustering(unittest.TestCase):
     def setUp(self):
         self.service = FIRMSSpatioTemporalClusteringService()

@@ -103,7 +103,6 @@ class IndiaFirmsManager:
     """
 
     def __init__(self):
-        ensure_directories()
         self._cached_india_data: Optional[Dict[str, Any]] = None
 
     def get_eastern_india_dataset(self) -> Optional[Dict[str, Any]]:

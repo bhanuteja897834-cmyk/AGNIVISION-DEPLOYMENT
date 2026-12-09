@@ -1,0 +1,46 @@
+.account-control {
+  position: relative;
+  flex: 0 0 auto;
+  color: #e2e8f0;
+}
+
+.account-control summary,
+.account-content button {
+  background: #163049;
+  border: 1px solid #51718a;
+  color: #f1f5f9;
+  padding: 7px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.account-content button:disabled {
+  cursor: wait;
+  opacity: .65;
+}
+
+.account-content {
+  position: absolute;
+  z-index: 1300;
+  inset-inline-end: 0;
+  top: calc(100% + 8px);
+  width: min(320px, calc(100vw - 28px));
+  padding: 12px;
+  border: 1px solid #51718a;
+  border-radius: 8px;
+  background: #0e2236;
+  color: #f1f5f9;
+  font-size: 13px;
+}
+
+.account-content p { margin: 0 0 10px; }
+.account-content form { display: grid; gap: 8px; }
+.account-content label { display: grid; gap: 4px; }
+.account-content input, .account-content select { width: 100%; box-sizing: border-box; padding: 6px; }
+.account-content code { overflow-wrap: anywhere; }
+.account-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.account-two-step { margin-block: 0 10px; }
+
+@media (max-width: 900px) {
+  .account-content { position: static; margin-top: 6px; }
+}

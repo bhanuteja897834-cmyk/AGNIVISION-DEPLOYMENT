@@ -25,7 +25,13 @@ from evidence_fusion import (
     fuse_event_evidence,
     EVIDENCE_THRESHOLDS,
 )
+import main
 from main import app
+
+
+from isolated_backend import module_fixture
+
+setUpModule, tearDownModule = module_fixture(main)
 
 
 class TestEvidenceFusion(unittest.TestCase):

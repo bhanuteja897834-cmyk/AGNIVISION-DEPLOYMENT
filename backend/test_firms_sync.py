@@ -34,6 +34,12 @@ except ImportError:
     import main as main_module
 
 
+from isolated_backend import module_fixture
+from backend.supabase_auth_test_support import synthetic_auth
+
+setUpModule, tearDownModule = module_fixture(main_module)
+
+
 class TestFIRMSAutoSync(unittest.TestCase):
     def setUp(self):
         self.mock_ingestion = MagicMock(spec=FIRMSIngestionService)
@@ -148,12 +154,15 @@ class TestFIRMSAutoSync(unittest.TestCase):
 
     def test_07_manual_sync_endpoint_busy_handling(self):
         """Test POST /api/v1/hotspots/sync returns 409 when busy."""
+        identity = self.enterContext(synthetic_auth(main_module.app))
         with patch.object(main_module.firms_sync_scheduler, "trigger_sync") as mock_trigger:
             mock_trigger.return_value = {
                 "status": "busy",
                 "message": "A FIRMS synchronization job is already in progress."
             }
-            resp = self.client.post("/api/v1/hotspots/sync", json={"days": 3})
+            resp = self.client.post(
+                "/api/v1/hotspots/sync", json={"days": 3}, headers=identity.headers("firms:sync", aal="aal2")
+            )
             self.assertEqual(resp.status_code, 409)
             self.assertIn("already in progress", resp.json()["detail"])
 

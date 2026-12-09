@@ -1,8 +1,8 @@
 """
 Unit tests for AGNIVISION-GIS Trained Random Forest ML Inference Service (Step 2)
 Tests:
-- Model metadata inspection (type, estimators, classes, 13 features)
-- Exact 13 features extraction and sequence
+- V1 model metadata inspection (type, estimators, classes, 25 features)
+- Exact 25-feature extraction and sequence
 - Missing/invalid feature validation
 - Weather unavailability handling
 - Model inference and probability calibration on EVT-000029 and EVT-000001
@@ -16,15 +16,20 @@ import unittest
 from fastapi.testclient import TestClient
 
 try:
-    from backend.ml_model import ml_model_service, EXPECTED_FEATURES
+    from backend.ml_model import ml_model_service, EXPECTED_FEATURES, MODEL_VERSION_V1
     import backend.main as main_module
 except ModuleNotFoundError:
-    from ml_model import ml_model_service, EXPECTED_FEATURES
+    from ml_model import ml_model_service, EXPECTED_FEATURES, MODEL_VERSION_V1
     import main as main_module
 
 app = main_module.app
 _ensure_events_cache = main_module._ensure_events_cache
 find_event = main_module.find_event
+
+
+from isolated_backend import module_fixture
+
+setUpModule, tearDownModule = module_fixture(main_module)
 
 
 class TestMLModelIntegration(unittest.TestCase):
@@ -35,7 +40,8 @@ class TestMLModelIntegration(unittest.TestCase):
 
     def test_01_model_loaded_and_metadata(self):
         """Verify model loads into memory once and matches training specifications."""
-        meta = ml_model_service.get_model_metadata()
+        meta = ml_model_service.get_model_metadata(version="v1")
+        self.assertEqual(meta["model_version"], MODEL_VERSION_V1)
         self.assertTrue(meta["is_loaded"], "Model must be loaded into memory")
         self.assertEqual(meta["model_type"], "RandomForestClassifier")
         self.assertEqual(meta["n_estimators"], 400)
@@ -97,7 +103,8 @@ class TestMLModelIntegration(unittest.TestCase):
         vector, feat_dict, err = ml_model_service.extract_features(
             observation=dummy_obs,
             spatial_context=[dummy_obs],
-            weather=dummy_weather
+            weather=dummy_weather,
+            version="v1"
         )
         self.assertIsNone(err)
         self.assertIsNotNone(vector)
@@ -128,19 +135,19 @@ class TestMLModelIntegration(unittest.TestCase):
         """Missing required features must return status unavailable without crashing."""
         # Missing brightness
         obs_no_b = {"latitude": 23.8, "longitude": 86.4, "bright_ti5": 298.2, "frp": 12.4}
-        res = ml_model_service.predict_observation(obs_no_b)
+        res = ml_model_service.predict_observation(obs_no_b, model_version="v1")
         self.assertEqual(res["status"], "unavailable")
         self.assertIn("brightness", res["reason"].lower())
 
         # Missing thermal channel (neither bright_t31 nor bright_ti5)
         obs_no_t31 = {"latitude": 23.8, "longitude": 86.4, "brightness": 335.5, "frp": 12.4}
-        res = ml_model_service.predict_observation(obs_no_t31)
+        res = ml_model_service.predict_observation(obs_no_t31, model_version="v1")
         self.assertEqual(res["status"], "unavailable")
         self.assertIn("bright_t31", res["reason"].lower())
 
         # Missing FRP
         obs_no_frp = {"latitude": 23.8, "longitude": 86.4, "brightness": 335.5, "bright_ti5": 298.2}
-        res = ml_model_service.predict_observation(obs_no_frp)
+        res = ml_model_service.predict_observation(obs_no_frp, model_version="v1")
         self.assertEqual(res["status"], "unavailable")
         self.assertIn("frp", res["reason"].lower())
 
@@ -148,7 +155,7 @@ class TestMLModelIntegration(unittest.TestCase):
         """If atmospheric weather is unavailable, prediction must be unavailable with explicit reason."""
         obs = {"latitude": 23.8, "longitude": 86.4, "brightness": 335.5, "bright_ti5": 298.2, "frp": 12.4}
         unavailable_weather = {"available": False}
-        res = ml_model_service.predict_observation(obs, weather=unavailable_weather)
+        res = ml_model_service.predict_observation(obs, weather=unavailable_weather, model_version="v1")
         self.assertEqual(res["status"], "unavailable")
         self.assertIn("weather", res["reason"].lower())
 
@@ -157,8 +164,9 @@ class TestMLModelIntegration(unittest.TestCase):
         ev = find_event("EVT-000029")
         self.assertIsNotNone(ev, "EVT-000029 must exist")
 
-        res = ml_model_service.predict_event(ev)
+        res = ml_model_service.predict_event(ev, model_version="v1")
         self.assertEqual(res["status"], "ready")
+        self.assertEqual(res["model_version"], MODEL_VERSION_V1)
         self.assertIn(res["predicted_class"], ["AGRICULTURAL_BURNING", "INDUSTRIAL_HEAT", "WILDLAND_FIRE"])
         self.assertGreater(res["confidence"], 0.0)
         self.assertLessEqual(res["confidence"], 1.0)
@@ -181,30 +189,33 @@ class TestMLModelIntegration(unittest.TestCase):
         ev = find_event("EVT-000001")
         self.assertIsNotNone(ev, "EVT-000001 must exist")
 
-        res = ml_model_service.predict_event(ev)
+        res = ml_model_service.predict_event(ev, model_version="v1")
         self.assertEqual(res["status"], "ready")
+        self.assertEqual(res["model_version"], MODEL_VERSION_V1)
         self.assertIn(res["predicted_class"], ["AGRICULTURAL_BURNING", "INDUSTRIAL_HEAT", "WILDLAND_FIRE"])
         prob_sum = sum(res["probabilities"].values())
         self.assertAlmostEqual(prob_sum, 1.0, places=2)
 
     def test_07_api_ml_predict_endpoint(self):
-        """Test GET /ml/predict?event_id=EVT-000029."""
-        resp = self.client.get("/ml/predict?event_id=EVT-000029")
+        """Test explicit V1 prediction through the API."""
+        resp = self.client.get("/ml/predict?event_id=EVT-000029&model_version=v1")
         self.assertEqual(resp.status_code, 200)
         data = resp.json()
         self.assertEqual(data.get("status"), "ready")
         self.assertEqual(data.get("event_id"), "EVT-000029")
+        self.assertEqual(data.get("model_version"), MODEL_VERSION_V1)
         self.assertIn(data.get("predicted_class"), ["AGRICULTURAL_BURNING", "INDUSTRIAL_HEAT", "WILDLAND_FIRE"])
         self.assertIn("confidence", data)
         self.assertIn("probabilities", data)
         self.assertIn("features_used", data)
 
     def test_08_api_ml_metadata_endpoint(self):
-        """Test GET /ml/metadata."""
-        resp = self.client.get("/ml/metadata")
+        """Test explicit V1 metadata through the API."""
+        resp = self.client.get("/ml/metadata?version=v1")
         self.assertEqual(resp.status_code, 200)
         data = resp.json()
         self.assertTrue(data.get("is_loaded"))
+        self.assertEqual(data.get("model_version"), MODEL_VERSION_V1)
         self.assertEqual(data.get("model_type"), "RandomForestClassifier")
         self.assertEqual(data.get("feature_count"), 25)
 

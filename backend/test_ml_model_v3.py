@@ -43,6 +43,11 @@ app = main_module.app
 _ensure_events_cache = main_module._ensure_events_cache
 
 
+from isolated_backend import module_fixture
+
+setUpModule, tearDownModule = module_fixture(main_module)
+
+
 class TestMLModelV3Integration(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

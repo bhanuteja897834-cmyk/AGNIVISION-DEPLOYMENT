@@ -33,6 +33,12 @@ except ImportError:
     import main as main_module
 
 
+from isolated_backend import module_fixture
+from backend.supabase_auth_test_support import synthetic_auth
+
+setUpModule, tearDownModule = module_fixture(main_module)
+
+
 class TestDateScopedBackfill(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -200,17 +206,21 @@ class TestDateScopedBackfill(unittest.TestCase):
 
     def test_07_api_backfill_validation(self):
         """H. Validation: /api/v1/maintenance/backfill rejects invalid date ranges."""
+        identity = self.enterContext(synthetic_auth(main_module.app))
+        headers = identity.headers("maintenance:backfill", aal="aal2")
         # Invalid format
         resp_bad_fmt = self.client.post(
             "/api/v1/maintenance/backfill",
-            json={"start_date": "invalid-date", "end_date": "2026-10-05"}
+            json={"start_date": "invalid-date", "end_date": "2026-10-05"},
+            headers=headers,
         )
         self.assertEqual(resp_bad_fmt.status_code, 400)
 
         # start_date > end_date
         resp_inverted = self.client.post(
             "/api/v1/maintenance/backfill",
-            json={"start_date": "2026-10-06", "end_date": "2026-10-01"}
+            json={"start_date": "2026-10-06", "end_date": "2026-10-01"},
+            headers=headers,
         )
         self.assertEqual(resp_inverted.status_code, 400)
 

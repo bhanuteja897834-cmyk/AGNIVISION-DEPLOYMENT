@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useRef } from "react";
+import AccountControl from "./AccountControl.jsx";
 
 export default function Navbar({
   activeTab = "dashboard",
@@ -200,6 +201,8 @@ export default function Navbar({
           🌙 Dark
         </button>
       </div>
+
+      <AccountControl />
 
       <div className="system-pill">
         <span className={isOnline ? "online-dot" : "offline-dot"} />

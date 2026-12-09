@@ -39,9 +39,21 @@ data/raw/
 
 # Runtime database
 backend/data/agnivision.db
+/data/hotspots.db
+/data/hotspots.db-wal
+/data/hotspots.db-shm
+/data/hotspots.db-journal
 
 # Existing large model ZIP
 
 # Git LFS models
 # These are intentionally NOT ignored:
 # backend/data/models/*.joblib
+
+# Keep locally generated runtime data out of version control
+/backend/verified_events.json
+/backend/asset_cache.json
+/backend/data/weather_cache.json
+/backend/geo_cache.json
+/backend/data/india/
+/persistent_data/

@@ -15,11 +15,17 @@ Targeted regression tests for P2 Event Detail Resolution Fix:
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 import backend.main as main_mod
 from backend.data.firms import FIRMSDatabase
 from data.firms.normalizer import normalize_firms_record
+
+
+from isolated_backend import module_fixture
+
+setUpModule, tearDownModule = module_fixture(main_mod)
 
 
 class TestEventResolutionP2(unittest.TestCase):
@@ -69,13 +75,17 @@ class TestEventResolutionP2(unittest.TestCase):
 
         self.orig_db = main_mod.firms_db
         main_mod.firms_db = self.db
+        self.enterContext(patch.object(main_mod, "ASSET_CACHE", {}))
 
     def tearDown(self):
-        main_mod.firms_db = self.orig_db
         try:
-            os.remove(self.temp_db_path)
-        except OSError:
-            pass
+            main_mod.ASSET_EXECUTOR.wait_for_tasks()
+        finally:
+            main_mod.firms_db = self.orig_db
+            try:
+                os.remove(self.temp_db_path)
+            except OSError:
+                pass
 
     def test_01_existing_cached_event_still_resolves(self):
         """TEST 1: Existing cached events resolve without hitting SQLite."""
@@ -156,6 +166,12 @@ class TestEventResolutionP2(unittest.TestCase):
         self.assertIn("summary", data)
         self.assertIn("thermal", data)
         self.assertIn("temporal", data)
+        self.assertEqual(data["facility_context"]["status"], "UNAVAILABLE")
+
+        main_mod.ASSET_EXECUTOR.wait_for_tasks()
+        cached = self.client.get("/events/EVT-003450/evidence")
+        self.assertEqual(cached.status_code, 200)
+        self.assertEqual(cached.json()["facility_context"]["status"], "NOT_IDENTIFIED")
 
     def test_07_classification_endpoint_works_for_reconstructed_event(self):
         """TEST 7: Classification endpoint (/events/{event_id}/classification) works for reconstructed event."""

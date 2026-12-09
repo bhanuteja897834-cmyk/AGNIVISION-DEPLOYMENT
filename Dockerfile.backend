@@ -4,6 +4,7 @@ WORKDIR /app
 
 ENV PYTHONPATH=/app/backend
 ENV AGNI_DB_PATH=/app/persistent_data/agnivision.db
+ENV WEB_CONCURRENCY=1
 
 RUN mkdir -p /app/persistent_data
 
@@ -15,4 +16,4 @@ COPY backend ./backend
 
 EXPOSE 8001
 
-CMD ["sh", "-c", "uvicorn backend.main:app --host 0.0.0.0 --port ${PORT:-8001}"]
+CMD ["sh", "-c", "exec uvicorn backend.main:app --host 0.0.0.0 --port ${PORT:-8001} --workers 1"]

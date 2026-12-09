@@ -16,6 +16,7 @@ import sys
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 import historical_baseline
+from anomaly_analysis import analyze_event_anomaly
 from historical_baseline import (
     query_sp_availability,
     select_baseline_period,
@@ -29,6 +30,11 @@ from historical_baseline import (
     TARGET_BASELINE_DAYS
 )
 import main
+
+
+from isolated_backend import module_fixture
+
+setUpModule, tearDownModule = module_fixture(main)
 
 
 class TestHistoricalBaseline(unittest.TestCase):
@@ -67,35 +73,16 @@ class TestHistoricalBaseline(unittest.TestCase):
         self.assertEqual(batches[-1]["day_range"], 5)
         self.assertEqual(batches[-1]["end_date"], "2026-06-30")
 
-    # D. Cache reuse
+    # D. Cache reuse with no key.
     def test_d_cache_reuse(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             mgr = HistoricalBaselineManager(cache_dir=tmpdir)
-            start_str, end_str = "2026-06-01", "2026-06-30"
-            raw_path, json_path = mgr.get_cache_file_paths(start_str, end_str)
-
-            # Pre-write dummy cached summary
-            dummy_cache = {
-                "quality_summary": {
-                    "dataset": "VIIRS_NOAA20_SP",
-                    "period_start": start_str,
-                    "period_end": end_str,
-                    "valid_days": 30,
-                    "valid_observation_count": 42
-                },
-                "overall_statistics": {"observation_count": 42},
-                "daily_statistics": [],
-                "spatial_grid": {"cells": []},
-                "last_retrieved_iso": "2026-09-25T12:00:00Z"
-            }
-            with open(json_path, "w", encoding="utf-8") as f:
-                json.dump(dummy_cache, f)
-
-            with patch.object(historical_baseline, "query_sp_availability", return_value={"min_date": "2018-04-01", "max_date": "2026-06-30"}):
-                mgr.load_or_fetch("dummy_key")
-
+            write_baseline_cache(mgr)
+            with patch.object(historical_baseline.requests, "get") as fetch:
+                mgr.load_or_fetch("")
+            fetch.assert_not_called()
             self.assertTrue(mgr.is_loaded)
-            self.assertEqual(mgr.quality_summary["valid_observation_count"], 42)
+            self.assertEqual(mgr.get_summary()["statistics"]["observation_count"], 1)
 
     # E. Coordinate validation
     def test_e_coordinate_validation(self):
@@ -300,33 +287,172 @@ class TestHistoricalBaseline(unittest.TestCase):
         self.assertLess(end, datetime.date(2026, 9, 16))
         self.assertEqual(end, datetime.date(2026, 9, 15))
 
-    # P, Q, R, S: API endpoint tests via FastAPI TestClient
-    def test_p_q_r_s_api_endpoints(self):
-        client = TestClient(main.app)
+    def test_unconfirmed_day_is_not_a_zero_day(self):
+        day = datetime.date(2026, 6, 1)
+        daily = compute_daily_baseline(day, day, [], {})
+        self.assertEqual(daily[0]["status"], "unavailable")
+        self.assertIsNone(daily[0]["observation_count"])
 
-        # 1. Summary endpoint
-        res_sum = client.get("/historical-baseline/summary")
-        self.assertEqual(res_sum.status_code, 200)
-        data_sum = res_sum.json()
-        self.assertIn("dataset", data_sum)
+    def test_keyless_manager_reports_unavailable_with_a_missing_or_corrupt_cache(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_dir = os.path.join(tmpdir, "missing")
+            mgr = HistoricalBaselineManager(cache_dir=cache_dir)
+            expected = {"status": "unavailable", "reason": historical_baseline.MISSING_KEY_REASON}
+            with patch.object(historical_baseline.requests, "get") as fetch:
+                mgr.load_or_fetch("")
+                self.assertFalse(os.path.exists(cache_dir))
+                _, path = mgr.get_cache_file_paths("2026-06-01", "2026-06-30")
+                with open(path, "w", encoding="utf-8") as stream:
+                    stream.write("not JSON")
+                mgr.load_or_fetch("")
+            fetch.assert_not_called()
+            for method in (mgr.get_summary, mgr.get_daily, mgr.get_grid, mgr.get_status):
+                self.assertEqual(method(), expected)
 
-        # 2. Daily endpoint
-        res_day = client.get("/historical-baseline/daily")
-        self.assertEqual(res_day.status_code, 200)
-        data_day = res_day.json()
-        self.assertIn("dataset", data_day)
+    def test_event_anomaly_keeps_the_manager_unavailable_reason(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = HistoricalBaselineManager(cache_dir=tmpdir)
+            with patch.object(historical_baseline.requests, "get") as fetch:
+                mgr.load_or_fetch("")
+                result = analyze_event_anomaly({"event_id": "EVT-SYNTHETIC"}, mgr)
+            fetch.assert_not_called()
+            self.assertEqual(result["status"], "UNAVAILABLE")
+            self.assertEqual(result["reason"], historical_baseline.MISSING_KEY_REASON)
+            self.assertNotIn("baseline_metrics", result)
 
-        # 3. Grid endpoint
-        res_grid = client.get("/historical-baseline/grid")
-        self.assertEqual(res_grid.status_code, 200)
-        data_grid = res_grid.json()
-        self.assertIn("cells", data_grid)
+    def test_header_only_csv_confirms_zero_but_error_body_does_not(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = HistoricalBaselineManager(cache_dir=tmpdir)
+            responses = [
+                MagicMock(status_code=200, text="latitude,longitude,bright_ti4,acq_date"),
+                MagicMock(status_code=200, text="FIRMS quota exceeded"),
+            ]
+            dates = {"min_date": "2026-06-01", "max_date": "2026-06-06"}
+            with (
+                patch.object(historical_baseline, "query_sp_availability", return_value=dates),
+                patch.object(historical_baseline.requests, "get", side_effect=responses),
+            ):
+                mgr.load_or_fetch("synthetic-key")
+            self.assertTrue(mgr.is_loaded)
+            self.assertEqual([d["observation_count"] for d in mgr.get_daily()["days"]], [0, 0, 0, 0, 0, None])
+            self.assertEqual(mgr.get_summary()["quality"]["valid_days"], 5)
+            self.assertEqual(mgr.get_summary()["quality"]["unavailable_days"], 1)
+            self.assertEqual(mgr.get_summary()["statistics"]["observation_count"], 0)
 
-        # 4. Status endpoint
-        res_stat = client.get("/historical-baseline/status")
-        self.assertEqual(res_stat.status_code, 200)
-        data_stat = res_stat.json()
-        self.assertIn("status", data_stat)
+    def test_no_confirmed_days_do_not_produce_a_cache_or_statistics(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = HistoricalBaselineManager(cache_dir=tmpdir)
+            with (
+                patch.object(historical_baseline, "query_sp_availability", return_value={
+                    "min_date": "2026-06-01", "max_date": "2026-06-01",
+                }),
+                patch.object(historical_baseline.requests, "get", return_value=MagicMock(status_code=502)),
+            ):
+                mgr.load_or_fetch("synthetic-key")
+            self.assertEqual(mgr.get_summary()["status"], "unavailable")
+            self.assertFalse(os.listdir(tmpdir))
+
+    def test_day_with_only_invalid_observations_is_unconfirmed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = HistoricalBaselineManager(cache_dir=tmpdir)
+            body = "latitude,longitude,bright_ti4,acq_date\n23.5,85.5,invalid,2026-06-01"
+            with (
+                patch.object(historical_baseline, "query_sp_availability", return_value={
+                    "min_date": "2026-06-01", "max_date": "2026-06-02",
+                }),
+                patch.object(historical_baseline.requests, "get", return_value=MagicMock(status_code=200, text=body)),
+            ):
+                mgr.load_or_fetch("synthetic-key")
+            self.assertEqual([day["observation_count"] for day in mgr.get_daily()["days"]], [None, 0])
+            self.assertEqual(mgr.get_summary()["quality"]["valid_days"], 1)
+
+    def test_availability_error_does_not_include_the_response_body(self):
+        with patch.object(historical_baseline.requests, "get", return_value=MagicMock(
+            status_code=200, text="unexpected upstream body synthetic-key",
+        )):
+            with self.assertRaisesRegex(RuntimeError, r"^Unexpected data availability CSV format\.$"):
+                query_sp_availability("synthetic-key")
+
+
+def write_baseline_cache(manager):
+    start, end = datetime.date(2026, 6, 1), datetime.date(2026, 6, 3)
+    observations = [
+        {"latitude": 23.5, "longitude": 85.5, "bright_ti4": 330.0, "frp": 2.5, "acq_date": start.isoformat()}
+    ]
+    daily = compute_daily_baseline(start, end, observations, {
+        start.isoformat(): True, "2026-06-02": True, end.isoformat(): False,
+    })
+    quality = {"period_start": start.isoformat(), "period_end": end.isoformat(), "requested_days": 3}
+    overall = compute_overall_baseline(daily, observations, quality)
+    _, filename = manager.get_cache_file_paths(start.isoformat(), end.isoformat())
+    with open(filename, "w", encoding="utf-8") as stream:
+        json.dump({
+            "quality_summary": quality,
+            "overall_statistics": overall,
+            "daily_statistics": daily,
+            "spatial_grid": compute_spatial_grid_baseline(observations),
+        }, stream)
+
+
+class TestHistoricalBaselineAPI(unittest.TestCase):
+    def setUp(self):
+        import main
+
+        self.manager = HistoricalBaselineManager(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(main, "get_historical_baseline_manager", return_value=self.manager))
+        self.key = self.enterContext(patch.object(main, "get_firms_map_key", return_value=""))
+        self.http = self.enterContext(patch.object(
+            historical_baseline.requests.Session, "send", side_effect=AssertionError("Network disabled in baseline tests"),
+        ))
+        # No application lifespan or database is needed for these four routes.
+        self.client = TestClient(main.app)
+        self.addCleanup(self.client.close)
+        self.addCleanup(self.http.assert_not_called)
+
+    def payloads(self):
+        result = {}
+        for name in ("summary", "daily", "grid", "status"):
+            response = self.client.get(f"/historical-baseline/{name}")
+            self.assertEqual(response.status_code, 200)
+            result[name] = response.json()
+        return result
+
+    def assert_unavailable(self, reason):
+        for name, response in self.payloads().items():
+            with self.subTest(endpoint=name):
+                self.assertEqual(response, {"status": "unavailable", "reason": reason})
+
+    def test_keyless_missing_cache_has_consistent_unavailable_payloads(self):
+        self.assert_unavailable(historical_baseline.MISSING_KEY_REASON)
+        self.assertFalse(os.listdir(self.manager.cache_dir))
+
+    def test_invalid_cache_does_not_publish_empty_statistics(self):
+        _, path = self.manager.get_cache_file_paths("2026-06-01", "2026-06-30")
+        for invalid in ("{invalid JSON", json.dumps({
+            "quality_summary": {"period_start": "2026-06-01", "period_end": "2026-06-30"},
+            "overall_statistics": {"observation_count": 0}, "daily_statistics": [],
+            "spatial_grid": {"cells": [], "total_populated_cells": 0},
+        })):
+            with self.subTest(invalid=invalid):
+                with open(path, "w", encoding="utf-8") as stream:
+                    stream.write(invalid)
+                self.assert_unavailable(historical_baseline.MISSING_KEY_REASON)
+
+    def test_cold_status_loads_valid_cache_without_a_key(self):
+        write_baseline_cache(self.manager)
+        self.assertEqual(self.client.get("/historical-baseline/status").json()["status"], "ready")
+        data = self.payloads()
+        self.assertEqual(data["summary"]["statistics"]["observation_count"], 1)
+        self.assertEqual(data["grid"]["total_populated_cells"], 1)
+        self.assertEqual(
+            [(day["status"], day["observation_count"]) for day in data["daily"]["days"]],
+            [("valid_with_observations", 1), ("zero_observations", 0), ("unavailable", None)],
+        )
+
+    def test_retrieval_failure_has_the_same_public_contract(self):
+        self.key.return_value = "synthetic-key"
+        with patch.object(historical_baseline, "query_sp_availability", side_effect=RuntimeError("synthetic-key")):
+            self.assert_unavailable(historical_baseline.RETRIEVAL_FAILURE_REASON)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useMemo } from "react";
 import "./HistoryView.css";
+import { fetchHistoricalData, historicalDayCount, loadHistoricalBaseline } from "../api/historicalBaseline.js";
+import BaselineUnavailable from "./BaselineUnavailable.js";
 
 const API_BASE = import.meta.env.VITE_API_BASE || "";
 
@@ -28,11 +30,10 @@ export default function HistoryView({ initialEventId, dataMode = "india" }) {
   const [error, setError] = useState(null);
 
   // Authoritative API States
-  const [statusData, setStatusData] = useState(null);
   const [summaryData, setSummaryData] = useState(null);
   const [dailyData, setDailyData] = useState(null);
   const [gridData, setGridData] = useState(null);
-  const [loadingDaily, setLoadingDaily] = useState(true);
+  const [baselineRevision, setBaselineRevision] = useState(0);
 
   // Daily Chart Metric & Hover
   const [dailyMetric, setDailyMetric] = useState("count"); // "count" | "brightness" | "frp"
@@ -57,6 +58,7 @@ export default function HistoryView({ initialEventId, dataMode = "india" }) {
   });
   const [anomalyData, setAnomalyData] = useState(null);
   const [loadingAnomaly, setLoadingAnomaly] = useState(false);
+  const [anomalyError, setAnomalyError] = useState(null);
 
   useEffect(() => {
     if (initialEventId) {
@@ -78,52 +80,30 @@ export default function HistoryView({ initialEventId, dataMode = "india" }) {
     return () => window.removeEventListener("popstate", handleUrlEvent);
   }, []);
 
-  // 1. Fetch Authoritative Baseline APIs
-  const fetchBaselineData = async () => {
-    try {
-      setLoading(true);
-      setLoadingDaily(true);
-      setError(null);
-
-      const modeParam = dataMode ? `?mode=${dataMode}` : "";
-      const [statusRes, summaryRes, dailyRes, gridRes] = await Promise.all([
-        fetch(`${API_BASE}/historical-baseline/status${modeParam}`),
-        fetch(`${API_BASE}/historical-baseline/summary${modeParam}`),
-        fetch(`${API_BASE}/historical-baseline/daily${modeParam}`),
-        fetch(`${API_BASE}/historical-baseline/grid${modeParam}`)
-      ]);
-
-      if (!statusRes.ok || !summaryRes.ok) {
-        throw new Error("Historical baseline endpoint returned non-200 status");
-      }
-
-      const [statusJson, summaryJson, dailyJson, gridJson] = await Promise.all([
-        statusRes.json(),
-        summaryRes.json(),
-        dailyRes.ok ? dailyRes.json() : null,
-        gridRes.ok ? gridRes.json() : null
-      ]);
-
-      setStatusData(statusJson);
-      setSummaryData(summaryJson);
-      if (dailyJson?.days && Array.isArray(dailyJson.days) && dailyJson.days.length > 0) {
-        setDailyData(dailyJson);
-      } else {
-        setDailyData(null);
-      }
-      setGridData(gridJson);
-    } catch (err) {
-      console.error("Error loading historical baseline:", err);
-      setError("Historical baseline temporarily unavailable");
-    } finally {
-      setLoading(false);
-      setLoadingDaily(false);
-    }
-  };
-
+  // 1. Fetch the baseline once per region or explicit refresh.
+  const fetchBaselineData = () => setBaselineRevision(revision => revision + 1);
   useEffect(() => {
-    fetchBaselineData();
-  }, [dataMode]);
+    const controller = new AbortController();
+    const { signal } = controller;
+    setLoading(true);
+    setError(null);
+    setHoveredDay(null);
+    loadHistoricalBaseline(API_BASE, dataMode, signal).then(({ summary, daily, grid }) => {
+      if (signal.aborted) return;
+      setSummaryData(summary);
+      setDailyData(daily);
+      setGridData(grid);
+    }).catch(err => {
+      if (signal.aborted) return;
+      setSummaryData(null);
+      setDailyData(null);
+      setGridData(null);
+      setError(err.message);
+    }).finally(() => {
+      if (!signal.aborted) setLoading(false);
+    });
+    return () => controller.abort();
+  }, [dataMode, baselineRevision]);
 
   // 2. Fetch Events for Anomaly Comparison Selector
   useEffect(() => {
@@ -147,29 +127,22 @@ export default function HistoryView({ initialEventId, dataMode = "india" }) {
   // 3. Fetch Selected Event Anomaly Analysis
   useEffect(() => {
     if (!selectedEventId) return;
-    let active = true;
+    const controller = new AbortController();
+    const { signal } = controller;
     setLoadingAnomaly(true);
-    const modeParam = dataMode ? `?mode=${dataMode}` : "";
-    fetch(`${API_BASE}/events/${selectedEventId}/anomaly${modeParam}`)
-      .then((res) => (res.ok ? res.json() : null))
+    setAnomalyData(null);
+    setAnomalyError(null);
+    const modeParam = dataMode ? `?mode=${encodeURIComponent(dataMode)}` : "";
+    const url = `${API_BASE}/events/${encodeURIComponent(selectedEventId)}/anomaly${modeParam}`;
+    fetchHistoricalData(url, "anomaly", { signal, includeUnavailable: true })
       .then((data) => {
-        if (active && data) {
-          setAnomalyData(data);
-          if (data.grid_cell?.cell_id) {
-            setHighlightedCellId(data.grid_cell.cell_id);
-          }
-        }
+        if (signal.aborted) return;
+        setAnomalyData(data);
+        if (data.grid_cell?.cell_id) setHighlightedCellId(data.grid_cell.cell_id);
       })
-      .catch((err) => {
-        console.warn(`Could not load anomaly for ${selectedEventId}:`, err);
-        if (active) setAnomalyData(null);
-      })
-      .finally(() => {
-        if (active) setLoadingAnomaly(false);
-      });
-    return () => {
-      active = false;
-    };
+      .catch(err => { if (!signal.aborted) setAnomalyError(err.message); })
+      .finally(() => { if (!signal.aborted) setLoadingAnomaly(false); });
+    return () => controller.abort();
   }, [selectedEventId, dataMode]);
 
   // Daily Chart Calculations
@@ -178,27 +151,14 @@ export default function HistoryView({ initialEventId, dataMode = "india" }) {
     return dailyData.days;
   }, [dailyData]);
 
-  const maxChartValue = useMemo(() => {
-    if (chartDays.length === 0) return 1;
-    if (dailyMetric === "count") {
-      return Math.max(...chartDays.map((d) => d.observation_count || 0), 1);
-    }
-    if (dailyMetric === "brightness") {
-      return Math.max(...chartDays.map((d) => d.brightness_ti4?.mean || 0), 1);
-    }
-    if (dailyMetric === "frp") {
-      return Math.max(...chartDays.map((d) => d.frp?.mean || 0), 1);
-    }
-    return 1;
-  }, [chartDays, dailyMetric]);
-
-  const minChartValue = useMemo(() => {
-    if (chartDays.length === 0) return 0;
-    if (dailyMetric === "brightness") {
-      return Math.min(...chartDays.map((d) => d.brightness_ti4?.mean || 300));
-    }
-    return 0;
-  }, [chartDays, dailyMetric]);
+  const confirmedDays = chartDays.filter(day => day.status !== "unavailable");
+  const measurements = confirmedDays.map(day => {
+    if (dailyMetric === "count") return day.observation_count;
+    return (dailyMetric === "brightness" ? day.brightness_ti4 : day.frp)?.mean;
+  }).filter(Number.isFinite);
+  const maxChartValue = Math.max(...measurements, 1);
+  const minChartValue = dailyMetric === "brightness" && measurements.length ? Math.min(...measurements) : 0;
+  const peakDay = confirmedDays.reduce((peak, day) => !peak || day.observation_count > peak.observation_count ? day : peak, null);
 
   // Grid Cells Filtered & Sorted
   const displayCells = useMemo(() => {
@@ -260,13 +220,7 @@ export default function HistoryView({ initialEventId, dataMode = "india" }) {
   if (error || !summaryData) {
     return (
       <div className="history-view-container">
-        <div className="history-error-container">
-          <div className="history-error-icon">⚠</div>
-          <h3 className="history-error-title">Historical baseline temporarily unavailable</h3>
-          <p className="history-error-desc">
-            Unable to connect to the backend historical baseline service (FastAPI port 8001).
-            Ensure the backend is active and that FIRMS archive baseline files are accessible.
-          </p>
+        <BaselineUnavailable className="history-error-container" reason={error || "Historical baseline data is unavailable."}>
           <button
             type="button"
             className="history-retry-btn"
@@ -274,26 +228,21 @@ export default function HistoryView({ initialEventId, dataMode = "india" }) {
           >
             Retry Connection
           </button>
-        </div>
+        </BaselineUnavailable>
       </div>
     );
   }
 
   // Authoritative values from API responses
-  const obsCount = summaryData?.statistics?.observation_count ?? statusData?.valid_observations ?? 0;
-  const periodText = formatDateRange(
-    summaryData?.period?.start ?? statusData?.selected_period?.start,
-    summaryData?.period?.end ?? statusData?.selected_period?.end
-  );
-  const meanBrightness = summaryData?.statistics?.brightness_ti4?.mean
-    ? `${summaryData.statistics.brightness_ti4.mean.toFixed(2)} K`
-    : "323.62 K";
-  const meanFrp = summaryData?.statistics?.frp?.mean
-    ? `${summaryData.statistics.frp.mean.toFixed(2)} MW`
-    : "3.71 MW";
-  const dataSource = summaryData?.dataset_type || "NASA FIRMS Standard Processing";
-  const datasetCode = summaryData?.dataset || statusData?.dataset || "VIIRS_NOAA20_SP";
-  const populatedCellsCount = gridData?.total_populated_cells ?? 464;
+  const obsCount = summaryData.statistics.observation_count;
+  const periodText = formatDateRange(summaryData.period.start, summaryData.period.end);
+  const brightness = summaryData.statistics.brightness_ti4?.mean;
+  const frp = summaryData.statistics.frp?.mean;
+  const meanBrightness = brightness == null ? "Unrecorded" : `${brightness.toFixed(2)} K`;
+  const meanFrp = frp == null ? "Unrecorded" : `${frp.toFixed(2)} MW`;
+  const dataSource = summaryData.dataset_type || "NASA FIRMS Standard Processing";
+  const datasetCode = summaryData.dataset;
+  const populatedCellsCount = gridData?.total_populated_cells;
 
   return (
     <div className="history-view-container">
@@ -329,7 +278,7 @@ export default function HistoryView({ initialEventId, dataMode = "india" }) {
             <h2 className="history-status-title">HISTORICAL BASELINE: ACTIVE</h2>
           </div>
           <span className="history-status-pill">
-            Status: {statusData?.status === "ready" ? "Available" : "Available"}
+            Status: Available
           </span>
         </div>
 
@@ -379,7 +328,7 @@ export default function HistoryView({ initialEventId, dataMode = "india" }) {
             <p>Daily thermal detection distribution across the June 2026 reference window</p>
           </div>
 
-          {!loadingDaily && chartDays.length > 0 && (
+          {chartDays.length > 0 && (
             <div className="history-chart-controls">
               <button
                 type="button"
@@ -406,24 +355,7 @@ export default function HistoryView({ initialEventId, dataMode = "india" }) {
           )}
         </div>
 
-        {/* Loading State */}
-        {loadingDaily && !dailyData ? (
-          <div className="history-chart-loading">
-            <div className="history-chart-skeleton-bars">
-              {Array.from({ length: 30 }).map((_, i) => (
-                <div
-                  key={i}
-                  className="history-skeleton-bar"
-                  style={{ height: `${20 + ((i * 7) % 65)}%` }}
-                />
-              ))}
-            </div>
-            <div className="history-chart-loading-overlay">
-              <div className="history-loading-spinner" />
-              <span>Loading daily historical baseline observations…</span>
-            </div>
-          </div>
-        ) : chartDays.length === 0 ? (
+        {chartDays.length === 0 ? (
           /* Empty State */
           <div className="history-chart-empty">
             <div style={{ fontSize: "28px" }}>📊</div>
@@ -441,13 +373,13 @@ export default function HistoryView({ initialEventId, dataMode = "india" }) {
                 </span>
                 <div className="history-tooltip-metrics">
                   <span className="history-tooltip-metric">
-                    Observations: <strong>{hoveredDay.observation_count}</strong>
+                    <strong>{historicalDayCount(hoveredDay)}</strong>
                   </span>
                   <span className="history-tooltip-metric">
-                    Mean Brightness: <strong>{hoveredDay.brightness_ti4?.mean?.toFixed(2)} K</strong>
+                    Mean Brightness: <strong>{hoveredDay.brightness_ti4?.mean == null ? "Unrecorded" : `${hoveredDay.brightness_ti4.mean.toFixed(2)} K`}</strong>
                   </span>
                   <span className="history-tooltip-metric">
-                    Max Brightness: <strong>{hoveredDay.brightness_ti4?.max?.toFixed(1)} K</strong>
+                    Max Brightness: <strong>{hoveredDay.brightness_ti4?.max == null ? "Unrecorded" : `${hoveredDay.brightness_ti4.max.toFixed(1)} K`}</strong>
                   </span>
                   <span className="history-tooltip-metric">
                     Mean FRP: <strong>{hoveredDay.frp?.mean != null ? `${hoveredDay.frp.mean.toFixed(2)} MW` : "Unrecorded"}</strong>
@@ -459,23 +391,16 @@ export default function HistoryView({ initialEventId, dataMode = "india" }) {
             {/* Bar Chart Visualization */}
             <div className="history-chart-wrapper">
               {chartDays.map((day, idx) => {
-                let val = 0;
+                const val = dailyMetric === "count" ? day.observation_count :
+                  (dailyMetric === "brightness" ? day.brightness_ti4 : day.frp)?.mean;
+                const isMissing = day.status === "unavailable" || val == null;
                 let fillPercent = 0;
-                let isMissing = false;
-                if (dailyMetric === "count") {
-                  val = day.observation_count || 0;
-                  fillPercent = val > 0 ? Math.max(4, Math.round((val / (maxChartValue || 1)) * 100)) : 0;
-                } else if (dailyMetric === "brightness") {
-                  val = day.brightness_ti4?.mean || 0;
-                  const range = (maxChartValue - minChartValue) || 1;
-                  fillPercent = val > 0 ? Math.max(8, Math.round(((val - minChartValue) / range) * 100)) : 0;
-                } else if (dailyMetric === "frp") {
-                  if (day.frp?.mean == null) {
-                    isMissing = true;
-                    fillPercent = 0;
+                if (!isMissing && val > 0) {
+                  if (dailyMetric === "brightness") {
+                    const range = (maxChartValue - minChartValue) || 1;
+                    fillPercent = Math.max(8, Math.round(((val - minChartValue) / range) * 100));
                   } else {
-                    val = day.frp.mean;
-                    fillPercent = val > 0 ? Math.max(5, Math.round((val / (maxChartValue || 1)) * 100)) : 0;
+                    fillPercent = Math.max(dailyMetric === "frp" ? 5 : 4, Math.round((val / maxChartValue) * 100));
                   }
                 }
 
@@ -503,13 +428,13 @@ export default function HistoryView({ initialEventId, dataMode = "india" }) {
                     tabIndex={0}
                     onFocus={() => setHoveredDay(day)}
                     role="button"
-                    aria-label={`${day.date}: ${day.observation_count} observations`}
+                    aria-label={`${day.date}: ${historicalDayCount(day)}`}
                   >
                     <div
                       className="history-bar-fill"
                       style={{
                         height: `${barHeightPx}px`,
-                        minHeight: barHeightPx > 0 ? "4px" : "0px",
+                        minHeight: isMissing || barHeightPx > 0 ? "4px" : "0px",
                         backgroundColor: isMissing
                           ? "transparent"
                           : dailyMetric === "frp"
@@ -538,22 +463,17 @@ export default function HistoryView({ initialEventId, dataMode = "india" }) {
               </div>
               <div className="history-summary-item">
                 <span>Daily Mean Count</span>
-                <span>{(obsCount / (chartDays.length || 1)).toFixed(1)} obs/day</span>
+                <span>{confirmedDays.length ? `${(obsCount / confirmedDays.length).toFixed(1)} obs/day` : "Unavailable"}</span>
               </div>
               <div className="history-summary-item">
                 <span>Peak Day</span>
                 <span>
-                  {(() => {
-                    const peak = [...chartDays].sort(
-                      (a, b) => (b.observation_count || 0) - (a.observation_count || 0)
-                    )[0];
-                    return peak ? `${peak.date} (${peak.observation_count} obs)` : "—";
-                  })()}
+                  {peakDay ? `${peakDay.date} (${peakDay.observation_count} obs)` : "Unavailable"}
                 </span>
               </div>
               <div className="history-summary-item">
                 <span>Quality Validated Days</span>
-                <span>{chartDays.length} / {chartDays.length} (100%)</span>
+                <span>{confirmedDays.length} / {chartDays.length} ({Math.round(100 * confirmedDays.length / chartDays.length)}%)</span>
               </div>
             </div>
           </>
@@ -754,7 +674,9 @@ export default function HistoryView({ initialEventId, dataMode = "india" }) {
           <div style={{ padding: "20px", textAlign: "center", color: "#94a3b8" }}>
             Computing statistical deviation against localized baseline…
           </div>
-        ) : anomalyData?.status === "UNAVAILABLE" || !anomalyData?.grid_cell ? (
+        ) : anomalyError ? (
+          <BaselineUnavailable className="history-error-container" reason={anomalyError} />
+        ) : anomalyData?.status === "UNAVAILABLE" ? (
           <div
             style={{
               marginTop: "12px",
@@ -779,7 +701,7 @@ export default function HistoryView({ initialEventId, dataMode = "india" }) {
                   {anomalyData?.event_id || selectedEventId} Baseline Evaluation
                 </strong>
                 <span style={{ fontSize: "12px", color: "#94a3b8", marginLeft: "10px" }}>
-                  Spatial Scope: <span style={{ color: "#eab308", fontWeight: 600 }}>Outside Baseline Region</span>
+                  Spatial Scope: <span style={{ color: "#eab308", fontWeight: 600 }}>Unavailable</span>
                 </span>
               </div>
               <span
@@ -790,7 +712,7 @@ export default function HistoryView({ initialEventId, dataMode = "india" }) {
                   border: "1px solid rgba(234, 179, 8, 0.4)"
                 }}
               >
-                ● {anomalyData?.interpretation === "INSUFFICIENT_BASELINE" ? `INSUFFICIENT BASELINE (OUTSIDE ${summaryData?.monitoring_region?.name?.toUpperCase() || "MONITORING REGION"})` : (anomalyData?.interpretation || "INSUFFICIENT BASELINE")}
+                ● {anomalyData.interpretation || "INSUFFICIENT BASELINE"}
               </span>
             </div>
 

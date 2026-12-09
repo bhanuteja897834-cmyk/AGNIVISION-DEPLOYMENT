@@ -10,6 +10,12 @@ import {
 import { usePaginatedEvents } from "../hooks/usePaginatedEvents";
 import "./EventEvaluation.css";
 
+import { useAuth } from "../auth/AuthProvider.jsx";
+import { getVerificationDetails, submitVerification, VerificationConflict } from "../api/protectedApi.js";
+
+import { fetchHistoricalData } from "../api/historicalBaseline.js";
+import BaselineUnavailable from "./BaselineUnavailable.js";
+
 const API_BASE = import.meta.env.VITE_API_BASE || "";
 
 /* =========================================================
@@ -291,6 +297,15 @@ export default function EventEvaluation({
   verifiedEvents = [],
   onRefreshVerified
 }) {
+  const auth = useAuth();
+  const verifyBlock = auth.block("verification:write");
+  const readBlock = auth.block("verification:read");
+  const subject = auth.state.access?.subject;
+  const [editTarget, setEditTarget] = useState(null);
+  const [verificationConflict, setVerificationConflict] = useState(false);
+  const [loadingDetails, setLoadingDetails] = useState(false);
+  const detailsRequest = useRef(null);
+
   // Server-side pagination hook (50 items per page across all 4,668+ persistent events)
   const {
     events: eventsList,
@@ -348,7 +363,6 @@ export default function EventEvaluation({
   const [verifSuccessMsg, setVerifSuccessMsg] = useState("");
   const [verifErrorMsg, setVerifErrorMsg] = useState("");
   const [showConfirmModal, setShowConfirmModal] = useState(false);
-  const [isEditingExisting, setIsEditingExisting] = useState(false);
 
   const [jumpInput, setJumpInput] = useState("");
 
@@ -401,32 +415,17 @@ export default function EventEvaluation({
   const [baselineError, setBaselineError] = useState(null);
 
   useEffect(() => {
-    let active = true;
-    async function fetchBaseline() {
-      try {
-        setLoadingBaseline(true);
-        setBaselineError(null);
-        const res = await fetch(`${API_BASE}/historical-baseline/summary`);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        if (active) {
-          if (data.status === "unavailable") {
-            setBaselineError(data.reason || "Historical baseline unavailable.");
-          } else {
-            setBaselineSummary(data);
-          }
-        }
-      } catch (err) {
-        if (active) setBaselineError(err.message || "Failed to load historical baseline");
-      } finally {
-        if (active) setLoadingBaseline(false);
-      }
-    }
-    fetchBaseline();
-    return () => {
-      active = false;
-    };
-  }, []);
+    const controller = new AbortController();
+    const { signal } = controller;
+    setLoadingBaseline(true);
+    setBaselineError(null);
+    setBaselineSummary(null);
+    fetchHistoricalData(`${API_BASE}/historical-baseline/summary?mode=${encodeURIComponent(dataMode)}`, "summary", { signal })
+      .then(data => { if (!signal.aborted) setBaselineSummary(data); })
+      .catch(err => { if (!signal.aborted) setBaselineError(err.message); })
+      .finally(() => { if (!signal.aborted) setLoadingBaseline(false); });
+    return () => controller.abort();
+  }, [dataMode]);
 
   // 4. Fetch Event Anomaly Analysis vs Historical Baseline (Step 6)
   const [anomalyData, setAnomalyData] = useState(null);
@@ -434,39 +433,18 @@ export default function EventEvaluation({
   const [anomalyError, setAnomalyError] = useState(null);
 
   useEffect(() => {
-    let active = true;
-    async function fetchAnomaly() {
-      if (!selectedEventId) return;
-      try {
-        setLoadingAnomaly(true);
-        setAnomalyError(null);
-        const res = await fetch(`${API_BASE}/events/${selectedEventId}/anomaly?mode=${dataMode}`);
-        if (!res.ok) {
-          if (res.status === 404) throw new Error(`Anomaly analysis for '${selectedEventId}' not found.`);
-          throw new Error(`Failed to load anomaly analysis (HTTP ${res.status})`);
-        }
-        const data = await res.json();
-        if (active) {
-          if (data.status === "unavailable") {
-            setAnomalyError(data.reason || "Historical baseline unavailable.");
-            setAnomalyData(null);
-          } else {
-            setAnomalyData(data);
-          }
-        }
-      } catch (err) {
-        if (active) {
-          setAnomalyError(err.message || "Failed to load anomaly analysis");
-          setAnomalyData(null);
-        }
-      } finally {
-        if (active) setLoadingAnomaly(false);
-      }
-    }
-    fetchAnomaly();
-    return () => {
-      active = false;
-    };
+    if (!selectedEventId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setLoadingAnomaly(true);
+    setAnomalyError(null);
+    setAnomalyData(null);
+    const url = `${API_BASE}/events/${encodeURIComponent(selectedEventId)}/anomaly?mode=${encodeURIComponent(dataMode)}`;
+    fetchHistoricalData(url, "anomaly", { signal })
+      .then(data => { if (!signal.aborted) setAnomalyData(data); })
+      .catch(err => { if (!signal.aborted) setAnomalyError(err.message); })
+      .finally(() => { if (!signal.aborted) setLoadingAnomaly(false); });
+    return () => controller.abort();
   }, [selectedEventId, dataMode]);
 
   // 5. Fetch Evidence Profile & Fusion (Step 7)
@@ -801,12 +779,12 @@ export default function EventEvaluation({
   const existingVerification = useMemo(() => {
     if (!Array.isArray(verifiedEvents) || !selectedEventId) return null;
     return verifiedEvents.find((v) => {
-      const vEid = v?.event_id || v?.features?.event_id;
+      const vEid = v?.event_id;
       if (vEid) {
         return Boolean(selectedEventId && vEid.toUpperCase() === selectedEventId.toUpperCase());
       }
-      const lat = Number(v?.event?.latitude);
-      const lon = Number(v?.event?.longitude);
+      const lat = v?.event?.latitude;
+      const lon = v?.event?.longitude;
       const cLat = Number(centroid?.latitude);
       const cLon = Number(centroid?.longitude);
       return (
@@ -820,26 +798,52 @@ export default function EventEvaluation({
     });
   }, [verifiedEvents, centroid, selectedEventId]);
 
-  // Synchronize verification form state when event or existing verification changes
-  const prevEventIdRef = useRef(selectedEventId);
+  const editing = editTarget?.eventId === selectedEventId && editTarget?.subject === subject &&
+    !verifyBlock && !readBlock;
+
   useEffect(() => {
-    if (prevEventIdRef.current !== selectedEventId) {
-      prevEventIdRef.current = selectedEventId;
-      setIsEditingExisting(false);
-      setVerifSuccessMsg("");
-      setVerifErrorMsg("");
-      if (existingVerification) {
-        setSelectedLabel(existingVerification.label || "ACTIVE_FIRE");
-        setAnalystNotes(existingVerification.notes || existingVerification.features?.analyst_notes || "");
-      } else {
-        setSelectedLabel("ACTIVE_FIRE");
-        setAnalystNotes("");
+    setEditTarget(null);
+    setVerificationConflict(false);
+    setLoadingDetails(false);
+    setShowConfirmModal(false);
+    setVerifSuccessMsg("");
+    setVerifErrorMsg("");
+    setSelectedLabel("ACTIVE_FIRE");
+    setAnalystNotes("");
+    return () => detailsRequest.current?.abort();
+  }, [selectedEventId, dataMode, subject, verifyBlock, readBlock]);
+
+  async function openSavedVerification() {
+    if (verifyBlock || readBlock || loadingDetails) return;
+    const controller = new AbortController();
+    detailsRequest.current?.abort();
+    detailsRequest.current = controller;
+    setLoadingDetails(true);
+    setVerifErrorMsg("");
+    try {
+      const details = await getVerificationDetails(auth.request, selectedEventId, dataMode, controller.signal);
+      if (controller.signal.aborted) return;
+      if (!details.verified) throw new Error("This event has no saved verification to edit.");
+      if (details.record.event_id?.trim().toUpperCase() !== selectedEventId.trim().toUpperCase()) {
+        throw new Error("This older decision has no matching event ID. It can be reviewed in the dataset.");
       }
-    } else if (existingVerification && !isEditingExisting) {
-      setSelectedLabel(existingVerification.label || "ACTIVE_FIRE");
-      setAnalystNotes(existingVerification.notes || existingVerification.features?.analyst_notes || "");
+      setAnalystNotes(details.notes);
+      setSelectedLabel(details.label);
+      setEditTarget({ eventId: selectedEventId, subject, revision: details.revision });
+      setVerificationConflict(false);
+    } catch (error) {
+      if (!controller.signal.aborted) setVerifErrorMsg(error.message || "Could not load the saved verification.");
+    } finally {
+      if (!controller.signal.aborted) setLoadingDetails(false);
     }
-  }, [existingVerification, selectedEventId, isEditingExisting]);
+  }
+
+  function cancelEdit() {
+    setEditTarget(null);
+    setAnalystNotes("");
+    setSelectedLabel("ACTIVE_FIRE");
+    setVerifErrorMsg("");
+  }
 
   // Nearest facility computation from assets
   const nearestFacility = useMemo(() => {
@@ -862,15 +866,17 @@ export default function EventEvaluation({
 
   // Handle Human Verification initiation (triggers confirmation)
   function handleVerifySubmit(e) {
-    if (e) e.preventDefault();
+    e.preventDefault();
+    if (verifyBlock || verificationConflict || (existingVerification && !editing)) return;
     setVerifSuccessMsg("");
     setVerifErrorMsg("");
-    setShowConfirmModal(true);
+    setShowConfirmModal(selectedEventId);
   }
 
   // Execute confirmed verification submission
   async function executeVerifySubmit() {
-    if (submittingVerif) return;
+    if (verifyBlock || verificationConflict || submittingVerif ||
+        showConfirmModal !== selectedEventId || (existingVerification && !editing)) return;
     try {
       setSubmittingVerif(true);
       setVerifSuccessMsg("");
@@ -878,6 +884,7 @@ export default function EventEvaluation({
 
       const payload = {
         event_id: selectedEventId,
+        expected_revision: editing ? editTarget.revision : null,
         label: selectedLabel,
         notes: analystNotes.trim(),
         system_classification_at_review: classificationData?.classification || "UNKNOWN",
@@ -900,24 +907,18 @@ export default function EventEvaluation({
         mode: dataMode
       };
 
-      const res = await fetch(`${API_BASE}/verify-event`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
-
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson?.detail?.message || errJson?.detail || `HTTP ${res.status}`);
-      }
-
-      setVerifSuccessMsg(`Human verification saved successfully for ${selectedEventId}. Complete AI snapshot captured.`);
+      await submitVerification(auth.request, payload);
+      cancelEdit();
+      setVerifSuccessMsg(`Verification saved for ${selectedEventId}.`);
       setShowConfirmModal(false);
-      setIsEditingExisting(false);
       if (typeof onRefreshVerified === "function") {
         onRefreshVerified();
       }
     } catch (err) {
+      if (err instanceof VerificationConflict) {
+        setVerificationConflict(true);
+        onRefreshVerified?.();
+      }
       setVerifErrorMsg(`Verification submission failed: ${err.message}`);
       setShowConfirmModal(false);
     } finally {
@@ -1637,7 +1638,7 @@ export default function EventEvaluation({
             {/* 8. HISTORICAL BASELINE & ANOMALY ANALYSIS (STEP 6) */}
             <section className="eval-panel" id="eval-section-baseline">
               {(() => {
-                const interpCode = anomalyData?.interpretation || "WITHIN_BASELINE";
+                const interpCode = anomalyData?.interpretation;
                 const badgeClass =
                   interpCode === "WITHIN_BASELINE" ? "badge-within-baseline" :
                   interpCode === "ELEVATED" ? "badge-elevated" :
@@ -1665,7 +1666,7 @@ export default function EventEvaluation({
                         <span className="panel-header-icon">📊</span>
                         Historical Baseline & Anomaly Analysis
                       </h3>
-                      {anomalyData ? (
+                      {anomalyData && !baselineError ? (
                         <span className={`panel-chip live ${badgeClass}`}>
                           {interpLabel}
                         </span>
@@ -1676,27 +1677,18 @@ export default function EventEvaluation({
                       )}
                     </div>
 
-                    {(loadingBaseline || loadingAnomaly) && (
+                    {(loadingBaseline || (loadingAnomaly && !baselineError)) && (
                       <div className="eval-loading-bar" style={{ margin: "14px 0" }}>
                         <div className="loading-spinner" />
                         <span>Comparing event metrics against NASA FIRMS historical baseline...</span>
                       </div>
                     )}
 
-                    {(anomalyError || baselineError) && !loadingBaseline && !loadingAnomaly && !anomalyData && (
-                      <div className="baseline-unavailable-box">
-                        <div className="baseline-icon">◷</div>
-                        <strong className="baseline-title">Historical baseline comparison unavailable</strong>
-                        <p className="baseline-desc">{anomalyError || baselineError}</p>
-                        <div className="baseline-specs">
-                          <span className="baseline-spec-tag">Zero Synthetic Baselines</span>
-                          <span className="baseline-spec-tag">10-Day Sliding NRT != Archive</span>
-                          <span className="baseline-spec-tag">No Fabricated Percentiles</span>
-                        </div>
-                      </div>
+                    {!loadingBaseline && (baselineError || (!loadingAnomaly && anomalyError)) && (
+                      <BaselineUnavailable className="baseline-unavailable-box" reason={baselineError || anomalyError} />
                     )}
 
-                    {anomalyData && !loadingAnomaly && (
+                    {anomalyData && !baselineError && !loadingBaseline && !loadingAnomaly && (
                       <div className="anomaly-analysis-content">
                         {/* Status Banner */}
                         <div className={`anomaly-summary-banner ${badgeClass}`}>
@@ -1990,17 +1982,23 @@ export default function EventEvaluation({
                           {evidenceData.historical?.anomaly_status || "UNAVAILABLE"}
                         </span>
                       </div>
-                      <div className="evidence-card-body">
-                        <span className="evidence-card-metric">
-                          {evidenceData.historical?.grid_cell || "Regional"} ({evidenceData.historical?.cell_observation_count} hist. obs)
-                        </span>
-                        <span className="evidence-card-sub">
-                          Δ Brightness: <strong>{evidenceData.historical?.brightness_percent_difference != null ? `${evidenceData.historical.brightness_percent_difference > 0 ? "+" : ""}${evidenceData.historical.brightness_percent_difference}%` : "—"}</strong>
-                        </span>
-                        <span className="evidence-card-sub">
-                          $z$-score: {evidenceData.historical?.brightness_z_score != null ? `${evidenceData.historical.brightness_z_score > 0 ? "+" : ""}${evidenceData.historical.brightness_z_score}σ` : "Unavailable (n<3)"}
-                        </span>
-                      </div>
+                      {evidenceData.historical?.status === "AVAILABLE" && !baselineError ? (
+                        <div className="evidence-card-body">
+                          <span className="evidence-card-metric">
+                            {evidenceData.historical?.grid_cell || "Regional"} ({evidenceData.historical?.cell_observation_count} hist. obs)
+                          </span>
+                          <span className="evidence-card-sub">
+                            Δ Brightness: <strong>{evidenceData.historical?.brightness_percent_difference != null ? `${evidenceData.historical.brightness_percent_difference > 0 ? "+" : ""}${evidenceData.historical.brightness_percent_difference}%` : "—"}</strong>
+                          </span>
+                          <span className="evidence-card-sub">
+                            $z$-score: {evidenceData.historical?.brightness_z_score != null ? `${evidenceData.historical.brightness_z_score > 0 ? "+" : ""}${evidenceData.historical.brightness_z_score}σ` : "Unavailable (n<3)"}
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="evidence-card-body">
+                          <span className="evidence-card-sub">{baselineError || "Historical baseline comparison unavailable."}</span>
+                        </div>
+                      )}
                     </div>
 
                     {/* 4. Geographic Validation */}
@@ -2195,10 +2193,10 @@ export default function EventEvaluation({
                     </tr>
                     <tr>
                       <td><span className="evidence-cat-tag">HISTORICAL ANOMALY</span></td>
-                      <td><span className={`avail-pill ${anomalyData ? "yes" : "no"}`}>{anomalyData ? "Available" : "Unavailable"}</span></td>
+                      <td><span className={`avail-pill ${anomalyData && !baselineError ? "yes" : "no"}`}>{anomalyData && !baselineError ? "Available" : "Unavailable"}</span></td>
                       <td>NASA FIRMS VIIRS_NOAA20_SP</td>
                       <td>
-                        {anomalyData ? (
+                        {anomalyData && !baselineError ? (
                           <>
                             {anomalyData.interpretation === "WITHIN_BASELINE" ? "Within Baseline" : anomalyData.interpretation} · Δ Brightness: {anomalyData.comparisons?.brightness_percent_difference > 0 ? "+" : ""}{anomalyData.comparisons?.brightness_percent_difference}% (z={anomalyData.standardized_deviation?.brightness_z_score != null ? `${anomalyData.standardized_deviation.brightness_z_score}σ` : "n<3"}) · Δ FRP: {anomalyData.comparisons?.frp_percent_difference > 0 ? "+" : ""}{anomalyData.comparisons?.frp_percent_difference}%
                           </>
@@ -2625,7 +2623,7 @@ export default function EventEvaluation({
                     <div className="ai-evidence-tile">
                       <span className="tile-kicker">Historical Anomaly</span>
                       <strong className="tile-val">
-                        {assessmentData?.evidence?.historical_anomaly?.category || "WITHIN_BASELINE"}
+                        {assessmentData?.evidence?.historical_anomaly?.category || "UNAVAILABLE"}
                       </strong>
                     </div>
                     <div className="ai-evidence-tile">
@@ -2874,24 +2872,32 @@ export default function EventEvaluation({
             {verifErrorMsg && (
               <div className="eval-error-card" style={{ padding: "10px 14px" }}>
                 <span>⚠</span> {verifErrorMsg}
+                {verificationConflict && !verifyBlock && !readBlock && (
+                  <button type="button" className="update-verif-btn" onClick={openSavedVerification}
+                    disabled={loadingDetails || submittingVerif}>
+                    Reload saved decision
+                  </button>
+                )}
               </div>
             )}
 
-            {/* If already verified and not currently editing, display the read-only verified decision card */}
-            {existingVerification && !isEditingExisting ? (
+            {(verifyBlock || (existingVerification && readBlock)) && (
+              <p className="eval-muted" role="status">{verifyBlock || readBlock}</p>
+            )}
+
+            {existingVerification && !editing ? (
               <div className="verified-decision-display">
                 <div className="verified-decision-header">
                   <div className="decision-header-info">
                     <span className="verif-badge-pill">{existingVerification.label}</span>
-                    <span className="decision-header-title">Verified Ground-Truth Record</span>
+                    <span className="decision-header-title">Public Verification Summary</span>
                   </div>
-                  <button
-                    type="button"
-                    className="update-verif-btn"
-                    onClick={() => setIsEditingExisting(true)}
-                  >
-                    ✏ Update Verification Decision
-                  </button>
+                  {!verifyBlock && !readBlock && (
+                    <button type="button" className="update-verif-btn" onClick={openSavedVerification}
+                      disabled={loadingDetails || submittingVerif}>
+                      {loadingDetails ? "Loading saved decision…" : "Edit saved decision"}
+                    </button>
+                  )}
                 </div>
 
                 <div className="verified-decision-grid">
@@ -2902,22 +2908,6 @@ export default function EventEvaluation({
                   <div className="decision-grid-cell">
                     <span className="cell-label">Human Verification Label</span>
                     <span className="cell-val" style={{ color: "#34d399", fontWeight: "700" }}>{existingVerification.label}</span>
-                  </div>
-                  <div className="decision-grid-cell">
-                    <span className="cell-label">AI ML Class at Review</span>
-                    <span className="cell-val">
-                      {existingVerification.ai_snapshot?.ml_class
-                        ? `${existingVerification.ai_snapshot.ml_class} (${((existingVerification.ai_snapshot.ml_confidence || 0) * 100).toFixed(1)}%)`
-                        : "Not captured (Historical record)"}
-                    </span>
-                  </div>
-                  <div className="decision-grid-cell">
-                    <span className="cell-label">AI Assessment at Review</span>
-                    <span className="cell-val">
-                      {existingVerification.ai_snapshot?.assessment
-                        ? `${existingVerification.ai_snapshot.assessment.replace(/_/g, " ")} (${existingVerification.ai_snapshot.assessment_confidence || "MODERATE"})`
-                        : "Not captured (Historical record)"}
-                    </span>
                   </div>
                   <div className="decision-grid-cell">
                     <span className="cell-label">Initial Verification Timestamp</span>
@@ -2932,39 +2922,13 @@ export default function EventEvaluation({
                     </span>
                   </div>
                 </div>
-
-                <div className="verified-notes-box">
-                  <span className="cell-label">Analyst Rationale / Verification Notes:</span>
-                  <p className="verified-notes-text">
-                    {existingVerification.notes ||
-                      existingVerification.features?.analyst_notes ||
-                      "(No notes provided during initial review)"}
-                  </p>
-                </div>
               </div>
-            ) : (
-              /* Verification Form (for unverified events OR when editing existing) */
+            ) : !verifyBlock && (
               <form onSubmit={handleVerifySubmit} style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
-                {isEditingExisting && (
-                  <div className="verif-edit-notice">
-                    <div className="edit-notice-text">
-                      <span>✏</span>
-                      <span>
-                        <strong>Editing Verification Record:</strong> Submitting will update the verification record for <strong>{selectedEventId}</strong> while preserving the original verification timestamp.
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      className="cancel-edit-btn"
-                      onClick={() => {
-                        setIsEditingExisting(false);
-                        setSelectedLabel(existingVerification?.label || "ACTIVE_FIRE");
-                        setAnalystNotes(existingVerification?.notes || existingVerification?.features?.analyst_notes || "");
-                      }}
-                    >
-                      Cancel Edit
-                    </button>
-                  </div>
+                {editing && (
+                  <button type="button" className="cancel-edit-btn" onClick={cancelEdit} disabled={submittingVerif}>
+                    Cancel edit
+                  </button>
                 )}
 
                 <div className="labels-selection-grid">
@@ -3025,16 +2989,16 @@ export default function EventEvaluation({
                   <button
                     type="submit"
                     className="submit-verif-btn"
-                    disabled={submittingVerif}
+                    disabled={submittingVerif || verificationConflict}
                   >
-                    {isEditingExisting ? `Review & Confirm Update (${selectedLabel})` : `Review & Confirm Verification (${selectedLabel})`}
+                    {`Review & Confirm Verification (${selectedLabel})`}
                   </button>
                 </div>
               </form>
             )}
 
             {/* Confirmation Modal Overlay */}
-            {showConfirmModal && (
+            {showConfirmModal === selectedEventId && !verifyBlock && (!existingVerification || editing) && (
               <div className="verif-modal-backdrop" onClick={() => !submittingVerif && setShowConfirmModal(false)}>
                 <div className="verif-modal-content" onClick={(e) => e.stopPropagation()}>
                   <div className="verif-modal-header">
@@ -3108,7 +3072,7 @@ export default function EventEvaluation({
                       onClick={executeVerifySubmit}
                       disabled={submittingVerif}
                     >
-                      {submittingVerif ? "Recording Decision..." : isEditingExisting ? "Confirm & Update Decision" : "Confirm & Record Decision"}
+                      {submittingVerif ? "Recording Decision..." : "Confirm & Record Decision"}
                     </button>
                   </div>
                 </div>

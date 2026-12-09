@@ -6,7 +6,11 @@ Tests all 16 scenarios, verifying strict data integrity, isolation of human veri
 from automated system analyses, and non-pollution of production records.
 """
 
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 try:
     import backend.main as main_module
 except ModuleNotFoundError:
@@ -14,13 +18,32 @@ except ModuleNotFoundError:
 from fastapi.testclient import TestClient
 
 
+from isolated_backend import module_fixture
+from backend.supabase_auth_test_support import synthetic_auth
+
+setUpModule, tearDownModule = module_fixture(main_module)
+
+CONTROLLED_PREDICTION = {
+    "status": "ready",
+    "predicted_class": "WILDLAND_FIRE",
+    "confidence": 0.7,
+    "probabilities": {
+        "AGRICULTURAL_BURNING": 0.1,
+        "INDUSTRIAL_HEAT": 0.2,
+        "WILDLAND_FIRE": 0.7,
+    },
+}
+
+
 class TestHumanVerificationWorkflow(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.client = TestClient(main_module.app)
+        identity = cls.enterClassContext(synthetic_auth(main_module.app))
+        cls.client = TestClient(main_module.app, headers=identity.headers("verification:write", "verification:read"))
         # Pre-warm events
-        cls.client.get("/fires")
+        fires = cls.client.get("/fires").raise_for_status().json()["fires"]
+        cls.sample_fire = fires[0]
         cls.client.get("/events")
 
     def setUp(self):
@@ -53,12 +76,44 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
         ]
 
     def tearDown(self):
-        # Restore original list and save function, ensuring no pollution of production file
-        main_module.VERIFIED_EVENTS = self.original_verified_events
-        main_module.save_verified_events = self.original_save_verified_events
+        try:
+            main_module.ASSET_EXECUTOR.wait_for_tasks()
+        finally:
+            main_module.VERIFIED_EVENTS = self.original_verified_events
+            main_module.save_verified_events = self.original_save_verified_events
+
+    def _verify_with_controlled_prediction(self, payload):
+        real_predict_event = main_module.ml_model_service.predict_event
+
+        def predict_event(event, all_observations=None, model_version=None):
+            # Snapshot inference is unversioned. Let assessment run its explicit V2 call.
+            if model_version is not None:
+                return real_predict_event(event, all_observations=all_observations, model_version=model_version)
+            self.assertEqual(event["event_id"], payload["event_id"])
+            return deepcopy(CONTROLLED_PREDICTION)
+
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(main_module.ml_model_service, "predict_event", side_effect=predict_event),
+            patch.object(main_module, "VERIFICATION_FILE", str(Path(directory) / "verified_events.json")),
+            patch.object(main_module, "save_verified_events", self.original_save_verified_events),
+        ):
+            response = self.client.post("/verify-event", json=payload)
+            self.assertEqual(response.status_code, 200)
+            record = response.json()["record"]
+            stored_records = main_module.load_verified_events()
+
+        stored_record = next((item for item in stored_records if item["event_id"] == payload["event_id"]), None)
+        self.assertEqual(stored_record, record)
+        return stored_record
 
     # 1. Unverified event state
     def test_01_unverified_event_state(self):
+        self.assertTrue(self.sample_fire["weather_available"])
+        self.assertEqual(self.sample_fire["weather_source"], "Open-Meteo")
+        self.assertEqual(self.sample_fire["wind_speed_mps"], 2.5)
+        self.assertEqual(self.sample_fire["u10"], 2.17)
+
         # EVT-000003 is unverified
         res = self.client.get("/events/EVT-000003/verification")
         self.assertEqual(res.status_code, 200)
@@ -67,11 +122,16 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
         self.assertEqual(data["status"], "UNVERIFIED")
         self.assertFalse(data["verified"])
         self.assertIsNone(data["label"])
-        self.assertIsNone(data["record"])
+        self.assertNotIn("record", data)
+
+        details = self.client.get("/events/EVT-000003/verification/details")
+        self.assertEqual(details.status_code, 200)
+        self.assertIsNone(details.json()["record"])
 
     # 2. Valid human verification
     def test_02_valid_human_verification(self):
         payload = {
+            "expected_revision": None,
             "event_id": "EVT-000003",
             "label": "ACTIVE_FIRE",
             "notes": "Analyst verified visible plume signature.",
@@ -90,6 +150,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
     # 3. Invalid event ID
     def test_03_invalid_event_id(self):
         payload = {
+            "expected_revision": None,
             "event_id": "EVT-999999",
             "label": "ACTIVE_FIRE"
         }
@@ -100,6 +161,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
     # 4. Invalid label
     def test_04_invalid_label(self):
         payload = {
+            "expected_revision": None,
             "event_id": "EVT-000003",
             "label": "RANDOM_FIRE_LABEL"
         }
@@ -110,6 +172,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
     # 5. Missing label
     def test_05_missing_label(self):
         payload = {
+            "expected_revision": None,
             "event_id": "EVT-000003",
             "notes": "Forgot to supply label"
         }
@@ -120,6 +183,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
     def test_06_verification_notes(self):
         notes_text = "Corroborated with Sentinel-2 optical imagery."
         payload = {
+            "expected_revision": None,
             "event_id": "EVT-000003",
             "label": "WILDLAND_FIRE",
             "notes": notes_text
@@ -133,7 +197,9 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
     # 7. Duplicate / update verification
     def test_07_duplicate_verification(self):
         # EVT-000002 is already verified as INDUSTRIAL_HEAT in setUp
+        details = self.client.get("/events/EVT-000002/verification/details").raise_for_status().json()
         payload = {
+            "expected_revision": details["revision"],
             "event_id": "EVT-000002",
             "label": "UNKNOWN",
             "notes": "Updated decision upon closer inspection."
@@ -164,6 +230,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
 
         # Human verifies with a conflicting or different label
         payload = {
+            "expected_revision": None,
             "event_id": "EVT-000003",
             "label": "AGRICULTURAL_BURNING",
             "notes": "Human analyst verification decision."
@@ -179,6 +246,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
     def test_10_event_history_remains_unchanged(self):
         hist_before = self.client.get("/events/EVT-000003/history").json()
         payload = {
+            "expected_revision": None,
             "event_id": "EVT-000003",
             "label": "WILDLAND_FIRE"
         }
@@ -192,6 +260,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
     def test_11_evidence_profile_remains_unchanged(self):
         evi_before = self.client.get("/events/EVT-000003/evidence").json()
         payload = {
+            "expected_revision": None,
             "event_id": "EVT-000003",
             "label": "INDUSTRIAL_HEAT"
         }
@@ -204,6 +273,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
     def test_12_anomaly_analysis_remains_unchanged(self):
         anom_before = self.client.get("/events/EVT-000003/anomaly").json()
         payload = {
+            "expected_revision": None,
             "event_id": "EVT-000003",
             "label": "ACTIVE_FIRE"
         }
@@ -213,7 +283,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
 
     # 13. Verification endpoint response structure
     def test_13_verification_endpoint_response(self):
-        res = self.client.get("/events/EVT-000002/verification")
+        res = self.client.get("/events/EVT-000002/verification/details")
         self.assertEqual(res.status_code, 200)
         data = res.json()
         keys = ["event_id", "status", "verified", "label", "verified_at", "updated_at", "notes", "system_classification_at_review", "record"]
@@ -223,17 +293,19 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
     # 14. Multiple verified events in dataset
     def test_14_multiple_verified_events(self):
         payload = {
+            "expected_revision": None,
             "event_id": "EVT-000001",
             "label": "ACTIVE_FIRE"
         }
         res = self.client.post("/verify-event", json=payload)
         self.assertEqual(res.status_code, 200)
         list_res = self.client.get("/verified-events").json()
-        self.assertGreaterEqual(len(list_res), 2)
+        self.assertGreaterEqual(len(list_res["events"]), 2)
 
     # 15. UNKNOWN human verification
     def test_15_unknown_human_verification(self):
         payload = {
+            "expected_revision": None,
             "event_id": "EVT-000003",
             "label": "UNKNOWN",
             "notes": "Insufficient resolution to verify source."
@@ -245,18 +317,23 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
     # 16. All five human labels allowed
     def test_16_all_five_human_labels(self):
         labels = ["ACTIVE_FIRE", "INDUSTRIAL_HEAT", "AGRICULTURAL_BURNING", "WILDLAND_FIRE", "UNKNOWN"]
+        revision = None
         for lbl in labels:
             payload = {
+                "expected_revision": revision,
                 "event_id": "EVT-000003",
                 "label": lbl
             }
             res = self.client.post("/verify-event", json=payload)
             self.assertEqual(res.status_code, 200, f"Failed for label: {lbl}")
             self.assertEqual(res.json()["label"], lbl)
+            self.assertNotEqual(res.json()["revision"], revision)
+            revision = res.json()["revision"]
 
     # 17. New verification stores complete AI snapshot
     def test_17_new_verification_stores_ai_snapshot(self):
         payload = {
+            "expected_revision": None,
             "event_id": "EVT-000029",
             "label": "INDUSTRIAL_HEAT",
             "notes": "Analyst verified recurring industrial heat source."
@@ -275,20 +352,17 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
     # 18. ML probabilities are preserved in AI snapshot
     def test_18_ml_probabilities_preserved(self):
         payload = {
+            "expected_revision": None,
             "event_id": "EVT-000029",
             "label": "INDUSTRIAL_HEAT"
         }
-        res = self.client.post("/verify-event", json=payload)
-        self.assertEqual(res.status_code, 200)
-        ai_snap = res.json()["record"]["ai_snapshot"]
-        self.assertIsNotNone(ai_snap["ml_probabilities"])
-        for cls_name in ["AGRICULTURAL_BURNING", "INDUSTRIAL_HEAT", "WILDLAND_FIRE"]:
-            self.assertIn(cls_name, ai_snap["ml_probabilities"])
-            self.assertIsInstance(ai_snap["ml_probabilities"][cls_name], (int, float))
+        record = self._verify_with_controlled_prediction(payload)
+        self.assertEqual(record["ai_snapshot"]["ml_probabilities"], CONTROLLED_PREDICTION["probabilities"])
 
     # 19. Assessment explanation is preserved in AI snapshot
     def test_19_assessment_explanation_preserved(self):
         payload = {
+            "expected_revision": None,
             "event_id": "EVT-000029",
             "label": "INDUSTRIAL_HEAT"
         }
@@ -300,24 +374,21 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
 
     # 20. Human label remains independent and is NOT overwritten by ML class
     def test_20_human_label_not_overwritten_by_ml(self):
-        # EVT-000029 has ML predicted class WILDLAND_FIRE, but analyst verifies as INDUSTRIAL_HEAT
         payload = {
+            "expected_revision": None,
             "event_id": "EVT-000029",
             "label": "INDUSTRIAL_HEAT",
             "notes": "Analyst confirms physical industrial facility despite spectral ML class."
         }
-        res = self.client.post("/verify-event", json=payload)
-        self.assertEqual(res.status_code, 200)
-        rec = res.json()["record"]
-        # Human label remains strictly what analyst provided
-        self.assertEqual(rec["label"], "INDUSTRIAL_HEAT")
-        # ML class remains independent
-        self.assertEqual(rec["ai_snapshot"]["ml_class"], "WILDLAND_FIRE")
+        record = self._verify_with_controlled_prediction(payload)
+        self.assertEqual(record["label"], "INDUSTRIAL_HEAT")
+        self.assertEqual(record["ai_snapshot"]["ml_class"], CONTROLLED_PREDICTION["predicted_class"])
+        self.assertNotEqual(record["label"], record["ai_snapshot"]["ml_class"])
 
     # 21. Historical records without AI snapshot remain readable without errors
     def test_21_historical_records_readable_without_ai_snapshot(self):
         # In setUp, EVT-000002 has no ai_snapshot
-        res = self.client.get("/events/EVT-000002/verification")
+        res = self.client.get("/events/EVT-000002/verification/details")
         self.assertEqual(res.status_code, 200)
         data = res.json()
         self.assertEqual(data["status"], "VERIFIED")
@@ -333,15 +404,20 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
             self.assertIn(k, data)
         self.assertEqual(data["total_records"], len(data["records"]))
 
-    # 23. Enhanced /verified-events endpoint includes summary counts
+    # 23. Public counts and authenticated dataset completeness
     def test_23_enhanced_verified_events_endpoint(self):
         res = self.client.get("/verified-events")
         self.assertEqual(res.status_code, 200)
         data = res.json()
-        self.assertIn("count", data)
-        self.assertIn("ai_snapshots_count", data)
-        self.assertIn("feature_vectors_count", data)
-        self.assertIn("events", data)
+        self.assertEqual(set(data), {"ok", "count", "events"})
+        self.assertEqual(data["count"], len(data["events"]))
+
+        res = self.client.get("/verified-events/dataset")
+        self.assertEqual(res.status_code, 200)
+        dataset = res.json()
+        self.assertEqual(data["count"], dataset["total_records"])
+        self.assertEqual(dataset["complete_ai_snapshots"], sum(r.get("ai_snapshot_available") is True for r in dataset["records"]))
+        self.assertEqual(dataset["complete_feature_vectors"], sum(r.get("feature_vector_available") is True for r in dataset["records"]))
 
 
 if __name__ == "__main__":

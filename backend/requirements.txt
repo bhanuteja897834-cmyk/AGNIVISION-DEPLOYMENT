@@ -9,3 +9,4 @@ pandas>=2.2.0
 shapely>=2.0.0
 global-land-mask>=1.0.0
 httpx>=0.27.0
+PyJWT[crypto]>=2.15.1,<3

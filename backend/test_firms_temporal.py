@@ -20,7 +20,13 @@ from data.firms.models import FIRMSDatabase
 from data.firms.normalizer import normalize_firms_record, calculate_raw_hash, normalize_acq_time
 from data.firms.client import FIRMSClient, generate_date_chunks, sanitize_message, DEFAULT_INDIA_BBOX
 from data.firms.ingestion import FIRMSIngestionService
+import main
 from main import app
+
+
+from isolated_backend import module_fixture
+
+setUpModule, tearDownModule = module_fixture(main)
 
 
 class TestFIRMSTemporalPipeline(unittest.TestCase):
@@ -30,7 +36,9 @@ class TestFIRMSTemporalPipeline(unittest.TestCase):
         self.test_dir = tempfile.mkdtemp()
         self.test_db_path = os.path.join(self.test_dir, "test_temporal.db")
         self.db = FIRMSDatabase(db_path=self.test_db_path)
-        self.client = TestClient(app)
+        self.enterContext(patch.object(main, "firms_db", self.db))
+        self.enterContext(patch.object(main.firms_ingestion_service, "db", self.db))
+        self.client = self.enterContext(TestClient(app))
 
     def tearDown(self):
         shutil.rmtree(self.test_dir, ignore_errors=True)

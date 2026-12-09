@@ -67,9 +67,15 @@ BBOX_STR = f"{int(MONITORING_REGION['west'])},{int(MONITORING_REGION['south'])},
 TARGET_BASELINE_DAYS = 30
 MAX_BATCH_DAYS = 5
 GRID_RESOLUTION_DEG = 0.1
+MISSING_KEY_REASON = "No usable historical baseline cache is available and the server has no FIRMS key configured."
+RETRIEVAL_FAILURE_REASON = "Historical baseline data could not be retrieved or processed."
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CACHE_DIR = os.path.join(BASE_DIR, "data", "historical_firms")
+
+
+class HistoricalBaselineUnavailable(RuntimeError):
+    """Baseline retrieval failed with a public-safe reason."""
 
 
 def sanitize_key(message: str, key: str = "") -> str:
@@ -102,19 +108,15 @@ def query_sp_availability(map_key: str, timeout: int = 15) -> Dict[str, str]:
 
     try:
         response = requests.get(url, timeout=timeout)
-    except requests.RequestException as e:
-        safe_err = sanitize_key(str(e), map_key)
-        logger.error(f"[HISTORICAL] Network error querying data availability: {safe_err}")
-        raise RuntimeError(f"Could not connect to FIRMS data availability endpoint: {safe_err}")
+    except requests.RequestException:
+        raise RuntimeError("Could not connect to FIRMS data availability endpoint.") from None
 
     if response.status_code != 200:
-        safe_body = sanitize_key(response.text[:200], map_key)
-        logger.error(f"[HISTORICAL] Data availability query returned HTTP {response.status_code}: {safe_body}")
-        raise RuntimeError(f"FIRMS data availability returned HTTP {response.status_code}: {safe_body}")
+        raise RuntimeError(f"FIRMS data availability returned HTTP {response.status_code}.")
 
     lines = [l.strip() for l in response.text.strip().split("\n") if l.strip()]
     if len(lines) < 2:
-        raise RuntimeError(f"Unexpected data availability CSV format: {response.text[:200]}")
+        raise RuntimeError("Unexpected data availability CSV format.")
 
     reader = csv.DictReader(lines)
     for row in reader:
@@ -132,12 +134,12 @@ def query_sp_availability(map_key: str, timeout: int = 15) -> Dict[str, str]:
     first_row = lines[1].split(",")
     if len(first_row) >= 3:
         return {
-            "data_id": first_row[0].strip(),
+            "data_id": SOURCE_DATASET,
             "min_date": first_row[1].strip(),
             "max_date": first_row[2].strip()
         }
 
-    raise RuntimeError(f"Unable to parse min/max date from availability response: {response.text[:200]}")
+    raise RuntimeError("Unable to parse min/max date from availability response.")
 
 
 # =========================================================
@@ -323,7 +325,7 @@ def compute_daily_baseline(
 
     while curr <= period_end:
         date_str = curr.strftime("%Y-%m-%d")
-        is_available = batch_retrieval_status.get(date_str, True)
+        is_available = batch_retrieval_status.get(date_str, False)
 
         if not is_available:
             daily_list.append({
@@ -510,6 +512,55 @@ class HistoricalBaselineManager:
         summary_json_path = os.path.join(self.cache_dir, f"{filename_base}_baseline.json")
         return raw_csv_path, summary_json_path
 
+    def _load_cached_baseline(self, path: str) -> None:
+        with open(path, "r", encoding="utf-8") as stream:
+            cached = json.load(stream)
+        quality = cached["quality_summary"]
+        statistics = cached["overall_statistics"]
+        daily = cached["daily_statistics"]
+        grid = cached["spatial_grid"]
+        start = datetime.date.fromisoformat(quality["period_start"])
+        end = datetime.date.fromisoformat(quality["period_end"])
+        if not isinstance(daily, list) or not daily or len(daily) != (end - start).days + 1:
+            raise ValueError("Invalid baseline cache coverage")
+        confirmed = 0
+        total = 0
+        for offset, day in enumerate(daily):
+            if day["date"] != (start + datetime.timedelta(days=offset)).isoformat():
+                raise ValueError("Invalid cached baseline date")
+            count = day["observation_count"]
+            status = day["status"]
+            measurements_missing = day.get("brightness_ti4") is None and day.get("frp") is None
+            if status == "unavailable" and count is None and measurements_missing:
+                continue
+            if type(count) is not int or not (
+                (status == "zero_observations" and count == 0 and measurements_missing) or
+                (status == "valid_with_observations" and count > 0)
+            ):
+                raise ValueError("Invalid cached baseline day")
+            confirmed += 1
+            total += count
+        if (not confirmed or statistics["observation_count"] != total or
+                not isinstance(grid["cells"], list) or grid["total_populated_cells"] != len(grid["cells"])):
+            raise ValueError("Invalid cached baseline statistics")
+
+        self.quality_summary = quality
+        self.overall_statistics = statistics
+        self.daily_statistics = daily
+        self.spatial_grid = grid
+        self.last_retrieved_iso = cached.get("last_retrieved_iso")
+        self.period_start, self.period_end = start, end
+        self.valid_observations = []
+        self.error_message = None
+        self.is_loaded = True
+
+    def _set_unavailable(self, reason: str) -> None:
+        self.error_message = reason
+        self.is_loaded = False
+
+    def _unavailable(self) -> Dict[str, Any]:
+        return {"status": "unavailable", "reason": self.error_message or "Historical baseline not loaded"}
+
     def load_or_fetch(self, map_key: str, force_refresh: bool = False) -> None:
         """
         Loads baseline from local cache if present, otherwise queries NASA FIRMS.
@@ -531,21 +582,16 @@ class HistoricalBaselineManager:
                         if fname.endswith(suffix):
                             cached_path = os.path.join(self.cache_dir, fname)
                             try:
-                                with open(cached_path, "r", encoding="utf-8") as f:
-                                    cached_data = json.load(f)
-                                self.quality_summary = cached_data["quality_summary"]
-                                self.overall_statistics = cached_data["overall_statistics"]
-                                self.daily_statistics = cached_data["daily_statistics"]
-                                self.spatial_grid = cached_data["spatial_grid"]
-                                self.last_retrieved_iso = cached_data.get("last_retrieved_iso")
-                                self.period_start = datetime.datetime.strptime(self.quality_summary.get("period_start", "2026-06-01"), "%Y-%m-%d").date()
-                                self.period_end = datetime.datetime.strptime(self.quality_summary.get("period_end", "2026-06-30"), "%Y-%m-%d").date()
-                                self.is_loaded = True
-                                self.error_message = None
-                                logger.info(f"[HISTORICAL] Loaded existing cached baseline from {fname}")
+                                self._load_cached_baseline(cached_path)
+                            except (OSError, ValueError, TypeError, KeyError, OverflowError):
+                                logger.warning("[HISTORICAL] Ignoring an invalid historical baseline cache.")
+                            else:
+                                logger.info("[HISTORICAL] Loaded an existing historical baseline cache.")
                                 return
-                            except Exception as load_err:
-                                logger.warning(f"[HISTORICAL] Failed loading cache {fname}: {load_err}")
+
+                if not map_key or not map_key.strip():
+                    self._set_unavailable(MISSING_KEY_REASON)
+                    return
 
                 # 1. Dynamic Availability Discovery
                 self.sp_availability = query_sp_availability(map_key)
@@ -562,38 +608,19 @@ class HistoricalBaselineManager:
 
                 raw_csv_path, json_cache_path = self.get_cache_file_paths(start_str, end_str)
 
-                # Check if processed JSON cache exists
-                if os.path.exists(json_cache_path) and not force_refresh:
-                    logger.info(f"[HISTORICAL] Loading cached baseline from {os.path.basename(json_cache_path)}")
-                    with open(json_cache_path, "r", encoding="utf-8") as f:
-                        cached_data = json.load(f)
-
-                    self.quality_summary = cached_data["quality_summary"]
-                    self.overall_statistics = cached_data["overall_statistics"]
-                    self.daily_statistics = cached_data["daily_statistics"]
-                    self.spatial_grid = cached_data["spatial_grid"]
-                    self.last_retrieved_iso = cached_data.get("last_retrieved_iso")
-                    self.is_loaded = True
-                    self.error_message = None
-                    return
-
                 # 3. Query FIRMS Area API in Batches of <= 5 days
                 batches = generate_request_batches(self.period_start, self.period_end, MAX_BATCH_DAYS)
                 raw_rows: List[Dict[str, str]] = []
                 batch_day_status: Dict[str, bool] = {}
-
-                # Pre-populate day status as True
-                curr_d = self.period_start
-                while curr_d <= self.period_end:
-                    batch_day_status[curr_d.strftime("%Y-%m-%d")] = True
-                    curr_d += datetime.timedelta(days=1)
+                required_columns = {"latitude", "longitude", "bright_ti4", "acq_date"}
 
                 logger.info(f"[HISTORICAL] Downloading {len(batches)} batches for period {start_str} to {end_str}")
 
                 for b in batches:
                     b_start = b["start_date"]
                     b_range = b["day_range"]
-                    b_end = b["end_date"]
+                    first_day = datetime.date.fromisoformat(b_start)
+                    batch_dates = {(first_day + datetime.timedelta(days=offset)).isoformat() for offset in range(b_range)}
                     bbox_str = f"{int(self.region['west'])},{int(self.region['south'])},{int(self.region['east'])},{int(self.region['north'])}"
                     url = f"https://firms.modaps.eosdis.nasa.gov/api/area/csv/{map_key}/{SOURCE_DATASET}/{bbox_str}/{b_range}/{b_start}"
                     redacted_url = sanitize_key(url, map_key)
@@ -601,25 +628,24 @@ class HistoricalBaselineManager:
 
                     try:
                         resp = requests.get(url, timeout=25)
-                        if resp.status_code == 200 and resp.text.strip():
-                            csv_file = io.StringIO(resp.text.strip())
-                            reader = csv.DictReader(csv_file)
-                            for row in reader:
-                                raw_rows.append({k.strip(): v.strip() for k, v in row.items() if k})
-                        else:
-                            logger.warning(f"[HISTORICAL] Batch {b_start} returned HTTP {resp.status_code}")
-                            curr_b = datetime.datetime.strptime(b_start, "%Y-%m-%d").date()
-                            end_b = datetime.datetime.strptime(b_end, "%Y-%m-%d").date()
-                            while curr_b <= end_b:
-                                batch_day_status[curr_b.strftime("%Y-%m-%d")] = False
-                                curr_b += datetime.timedelta(days=1)
-                    except requests.RequestException as e:
-                        logger.error(f"[HISTORICAL] Batch request failed for {b_start}: {sanitize_key(str(e), map_key)}")
-                        curr_b = datetime.datetime.strptime(b_start, "%Y-%m-%d").date()
-                        end_b = datetime.datetime.strptime(b_end, "%Y-%m-%d").date()
-                        while curr_b <= end_b:
-                            batch_day_status[curr_b.strftime("%Y-%m-%d")] = False
-                            curr_b += datetime.timedelta(days=1)
+                        if resp.status_code != 200:
+                            logger.warning("[HISTORICAL] Batch %s returned HTTP %s", b_start, resp.status_code)
+                            continue
+                        reader = csv.DictReader(io.StringIO(resp.text.strip().lstrip("\ufeff")), strict=True)
+                        if not required_columns.issubset(reader.fieldnames or ()):
+                            raise ValueError("Missing observation columns")
+                        batch_rows = [{key: value.strip() for key, value in row.items()} for row in reader]
+                        if any(row["acq_date"] not in batch_dates for row in batch_rows):
+                            raise ValueError("Unexpected observation date")
+                    except (requests.RequestException, csv.Error, ValueError, AttributeError):
+                        logger.warning("[HISTORICAL] Could not confirm availability for batch %s.", b_start)
+                        continue
+                    raw_rows.extend(batch_rows)
+                    batch_day_status.update(dict.fromkeys(batch_dates, True))
+
+                if not batch_day_status:
+                    self._set_unavailable("No historical baseline days could be confirmed by NASA FIRMS.")
+                    return
 
                 # 4. Validation, Normalization, Deduplication
                 raw_count = len(raw_rows)
@@ -634,12 +660,15 @@ class HistoricalBaselineManager:
                     "other": 0
                 }
                 seen_keys = set()
+                uncertain_days = set()
 
                 for raw in raw_rows:
                     record, discard_reason = validate_and_normalize_record(raw, self.period_start, self.period_end, region=self.region)
                     if discard_reason:
                         discarded_count += 1
                         discard_breakdown[discard_reason] = discard_breakdown.get(discard_reason, 0) + 1
+                        if discard_reason != "out_of_bounds":
+                            uncertain_days.add(raw["acq_date"])
                         continue
 
                     # Deduplication key
@@ -657,6 +686,13 @@ class HistoricalBaselineManager:
 
                     seen_keys.add(dup_key)
                     valid_obs.append(record)
+
+                observed_days = {observation["acq_date"] for observation in valid_obs}
+                for day in uncertain_days - observed_days:
+                    batch_day_status[day] = False
+                if not any(batch_day_status.values()):
+                    self._set_unavailable("No historical baseline days passed validation.")
+                    return
 
                 self.valid_observations = valid_obs
 
@@ -700,9 +736,6 @@ class HistoricalBaselineManager:
                 )
 
                 self.last_retrieved_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                self.is_loaded = True
-                self.error_message = None
-
                 # 7. Write to Local Deterministic Cache
                 # Save raw observations CSV
                 if raw_rows:
@@ -722,18 +755,18 @@ class HistoricalBaselineManager:
                         "last_retrieved_iso": self.last_retrieved_iso
                     }, f, indent=2)
 
-                logger.info(f"[HISTORICAL] Baseline successfully built and cached. Valid observations: {len(valid_obs)}")
+                self.error_message = None
+                self.is_loaded = True
+                logger.info("[HISTORICAL] Baseline built and cached. Valid observations: %s", len(valid_obs))
 
-            except Exception as e:
-                safe_err = sanitize_key(str(e), map_key)
-                logger.error(f"[HISTORICAL] Failed to load/build historical baseline: {safe_err}")
-                self.error_message = safe_err
-                self.is_loaded = False
-                raise
+            except Exception:
+                self._set_unavailable(RETRIEVAL_FAILURE_REASON)
+                logger.warning("[HISTORICAL] %s", RETRIEVAL_FAILURE_REASON)
+                raise HistoricalBaselineUnavailable(RETRIEVAL_FAILURE_REASON) from None
 
     def get_summary(self) -> Dict[str, Any]:
         if not self.is_loaded:
-            return {"status": "unavailable", "reason": self.error_message or "Historical baseline not loaded"}
+            return self._unavailable()
         return {
             "dataset": SOURCE_DATASET,
             "dataset_type": SOURCE_DATASET_TYPE,
@@ -749,7 +782,7 @@ class HistoricalBaselineManager:
 
     def get_daily(self) -> Dict[str, Any]:
         if not self.is_loaded:
-            return {"status": "unavailable", "reason": self.error_message or "Historical baseline not loaded"}
+            return self._unavailable()
         return {
             "dataset": SOURCE_DATASET,
             "period_start": self.quality_summary.get("period_start"),
@@ -760,10 +793,12 @@ class HistoricalBaselineManager:
 
     def get_grid(self) -> Dict[str, Any]:
         if not self.is_loaded:
-            return {"status": "unavailable", "reason": self.error_message or "Historical baseline not loaded"}
+            return self._unavailable()
         return self.spatial_grid
 
     def get_status(self) -> Dict[str, Any]:
+        if not self.is_loaded:
+            return self._unavailable()
         start_str = self.period_start.strftime("%Y-%m-%d") if self.period_start else "N/A"
         end_str = self.period_end.strftime("%Y-%m-%d") if self.period_end else "N/A"
         raw_csv_path, json_cache_path = self.get_cache_file_paths(start_str, end_str)
@@ -772,7 +807,7 @@ class HistoricalBaselineManager:
         cache_size = os.path.getsize(json_cache_path) if cache_exists else 0
 
         return {
-            "status": "ready" if self.is_loaded else ("error" if self.error_message else "uninitialized"),
+            "status": "ready",
             "dataset": SOURCE_DATASET,
             "dataset_type": SOURCE_DATASET_TYPE,
             "sp_availability": self.sp_availability,

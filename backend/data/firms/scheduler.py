@@ -71,6 +71,7 @@ class FIRMSAutoSyncScheduler:
 
         # Synchronization lock & lifecycle primitives
         self._lock = threading.Lock()
+        self._worker_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -225,30 +226,32 @@ class FIRMSAutoSyncScheduler:
             logger.info("[FIRMS_SYNC] Automatic sync scheduler is DISABLED via configuration.")
             return
 
-        if self._thread and self._thread.is_alive():
-            logger.warning("[FIRMS_SYNC] Scheduler worker thread is already running.")
-            return
+        with self._worker_lock:
+            if self._thread is not None and self._thread.is_alive():
+                logger.warning("[FIRMS_SYNC] Scheduler worker thread is already running.")
+                return
 
-        self._stop_event.clear()
-        self._thread = threading.Thread(
-            target=self._worker_loop,
-            name="agnivision-firms-autosync",
-            daemon=True
-        )
-        self._thread.start()
-        logger.info(
-            f"[FIRMS_SYNC] Automatic scheduler started successfully "
-            f"(interval: {self.interval_seconds} seconds)."
-        )
+            self._stop_event.clear()
+            self._thread = threading.Thread(
+                target=self._worker_loop,
+                name="agnivision-firms-autosync",
+                daemon=True
+            )
+            self._thread.start()
+            logger.info(
+                f"[FIRMS_SYNC] Automatic scheduler started successfully "
+                f"(interval: {self.interval_seconds} seconds)."
+            )
 
     def stop(self) -> None:
-        """Signals the background worker thread to stop cleanly and waits for termination."""
-        if self._thread and self._thread.is_alive():
-            logger.info("[FIRMS_SYNC] Stopping background sync scheduler...")
+        """Wait for the active sync and its post-sync hook to finish."""
+        with self._worker_lock:
             self._stop_event.set()
-            self._thread.join(timeout=3.0)
+            if self._thread is not None and self._thread.is_alive():
+                logger.info("[FIRMS_SYNC] Stopping background sync scheduler...")
+                self._thread.join()
+                logger.info("[FIRMS_SYNC] Background sync scheduler stopped.")
             self._thread = None
-            logger.info("[FIRMS_SYNC] Background sync scheduler stopped.")
 
     def get_status(self) -> Dict[str, Any]:
         """Returns the current synchronization status dictionary."""
