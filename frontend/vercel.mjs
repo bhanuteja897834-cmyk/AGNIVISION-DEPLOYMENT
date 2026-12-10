@@ -1,4 +1,4 @@
-const productionOrigin = "https://agnivision-deployment-production.up.railway.app";
+const productionOrigin = "https://legendary-space-giggle-4q75r66vgxqw3jr4g-8001.app.github.dev";
 const apiPaths = [
   "/api/:path+",
   "/events/:path+", "/events",

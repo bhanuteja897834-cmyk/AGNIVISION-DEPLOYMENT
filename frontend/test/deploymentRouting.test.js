@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-const production = "https://agnivision-deployment-production.up.railway.app";
+const production = "https://legendary-space-giggle-4q75r66vgxqw3jr4g-8001.app.github.dev";
 const development = "https://agnivision-development-test.up.railway.app";
 let imports = 0;
 
@@ -33,7 +33,7 @@ function checkRoutes(rewrites, origin) {
   for (const [source, destination] of routes) assert.equal(destination, origin + source);
 }
 
-test("production is pinned to production Railway even with a preview origin present", async () => {
+test("production is pinned to temporary Codespaces backend even with a preview origin present", async () => {
   checkRoutes(await routing("production", development), production);
 });
 
