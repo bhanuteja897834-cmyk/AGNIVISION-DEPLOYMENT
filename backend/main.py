@@ -247,10 +247,7 @@ def sync_fresh_firms_events(
     db = firms_db if db is None else db
     _ensure_events_cache()
     with EVENTS_CACHE_LOCK:
-        india_events = INDIA_EVENTS_CACHE.get("events")
-        if not india_events:
-            logger.warning("[EVENT_ENGINE] sync_fresh_firms_events aborted: INDIA_EVENTS_CACHE is empty.")
-            return 0
+        india_events = INDIA_EVENTS_CACHE.get("events") or []
         try:
             # Scalable Pipeline: query records requiring association (WHERE event_id IS NULL)
             # and process them in bounded batches until all unassociated records are associated
