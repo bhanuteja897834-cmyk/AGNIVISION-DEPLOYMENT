@@ -7,7 +7,7 @@ __pycache__
 .pytest_cache
 scratch
 
-# Runtime configuration is provided by Compose or the deployment environment.
+# Local runtime environment files are outside the build context.
 **/.env
 **/.env.*
 
@@ -15,13 +15,46 @@ scratch
 backend/data/ml_training_v2/
 backend/data/ml_training_v3/
 
-# Large historical/raw datasets - only include processed baseline JSON, exclude raw CSVs
-backend/data/historical_firms/*.csv
+# Keep private or unapproved assets out of local images.
+backend/data/models/
+backend/models/
+backend/data/model/
+backend/data/new_dataset/
+backend/data/india/
+backend/data/historical_firms/
+backend/data/existing/firms_eastern_india_918.json
+backend/data/ml_context_registry.joblib
+backend/data/osm_industrial_facilities.joblib
+backend/data/india_states.geojson
+backend/data/regional_lakes.geojson
+backend/data/india_globe_mask.npz
+frontend/src/assets/indiaOverview.json
+frontend/public/favicon.svg
+MODEL-DEPLOYMENT-PLAN.md
+MODEL-STARTUP-ARCHITECTURE-REVIEW.md
+RELEASE-CANDIDATE.md
 
 # Runtime data
+**/*.db
+**/*.db-*
+**/*.sqlite
+**/*.sqlite-*
+**/*.sqlite3
+**/*.sqlite3-*
+**/*.bak
+**/*.backup
+**/*.bkp
 backend/data/agnivision.db
 backend/verified_events.json
 data/hotspots.db
 data/hotspots.db-wal
 data/hotspots.db-shm
 data/hotspots.db-journal
+
+# Prevent future runtime output from entering the build context
+backend/verified-events-*.tmp
+backend/asset_cache.json
+backend/geo_cache.json
+backend/data/weather_cache.json
+backend/data/agnivision.db-*
+frontend/dist

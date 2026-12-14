@@ -1,946 +1,283 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState } from "react";
 import "./HistoryView.css";
-import { fetchHistoricalData, historicalDayCount, loadHistoricalBaseline } from "../api/historicalBaseline.js";
 import BaselineUnavailable from "./BaselineUnavailable.js";
+import DashboardIcon from "./DashboardIcon.jsx";
+import HistoricalBaselineTrend from "./HistoricalBaselineTrend.jsx";
+import HistoricalBaselineGrid from "./HistoricalBaselineGrid.jsx";
+import { normalizeTemporalEventId, temporalCatalogOptions } from "../api/temporalExplorer.js";
+import { useTemporalCatalog } from "../hooks/useTemporalExplorerData.js";
+import { archivePeriod, measure, signedMeasure, useBaselineRead } from "./historicalBaselineView.js";
 
-const API_BASE = import.meta.env.VITE_API_BASE || "";
+const apiBase = import.meta.env?.VITE_API_BASE || "";
+const interpretations = {
+  WITHIN_BASELINE: "Within reference range",
+  ELEVATED: "Elevated above reference",
+  HIGHLY_ELEVATED: "Highly elevated above reference",
+  BELOW_BASELINE: "Below reference",
+  INSUFFICIENT_BASELINE: "Insufficient reference data",
+};
 
-function formatDateRange(start, end) {
-  if (!start || !end) return "June 1–30, 2026";
-  const sParts = String(start).split("-");
-  const eParts = String(end).split("-");
-  if (sParts.length === 3 && eParts.length === 3) {
-    const months = [
-      "January", "February", "March", "April", "May", "June",
-      "July", "August", "September", "October", "November", "December"
-    ];
-    const sMonth = months[parseInt(sParts[1], 10) - 1] || sParts[1];
-    const sDay = parseInt(sParts[2], 10);
-    const eDay = parseInt(eParts[2], 10);
-    const year = sParts[0];
-    if (sParts[0] === eParts[0] && sParts[1] === eParts[1]) {
-      return `${sMonth} ${sDay}–${eDay}, ${year}`;
-    }
-  }
-  return `${start} to ${end}`;
+function ReadState({ request, label }) {
+  if (request.status === "loading") return <p className="baseline-notice" role="status">Loading {label}.</p>;
+  if (request.status !== "error" && request.status !== "unavailable") return null;
+  return (
+    <div className="baseline-notice" role="status">
+      <strong>{label.charAt(0).toUpperCase() + label.slice(1)} unavailable</strong>
+      <p>{request.reason}</p>
+      <button type="button" onClick={request.retry}>Retry</button>
+    </div>
+  );
 }
 
-export default function HistoryView({ initialEventId, dataMode = "india" }) {
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
+function ArchiveOverview({ summary, grid }) {
+  const { statistics, quality, dataset, dataset_type: type, period } = summary;
+  const region = summary.monitoring_region ?? grid?.monitoring_region;
+  return (
+    <section className="baseline-overview" aria-labelledby="baseline-period">
+      <div className="baseline-source">
+        <span className="baseline-chip">{statistics.observation_count === 0 ? "No detections in confirmed data" : "Archive available"}</span>
+        <h2 id="baseline-period">{archivePeriod(period)}</h2>
+        <p>{region?.name ?? "Reference region unavailable"}</p>
+        {region && <p className="baseline-coordinates">{region.west}° to {region.east}° longitude · {region.south}° to {region.north}° latitude</p>}
+        <p className="baseline-muted">{dataset}{type && " · " + type}</p>
+      </div>
+      <dl className="baseline-metrics baseline-overview-metrics">
+        <div><dt>Archived detections</dt><dd>{measure(statistics.observation_count)}</dd></div>
+        <div><dt>Confirmed archive days</dt><dd>{measure(quality?.valid_days)}{Number.isFinite(period.requested_days) && " of " + period.requested_days}</dd></div>
+        <div><dt>Regional mean brightness</dt><dd>{measure(statistics.brightness_ti4?.mean, "K")}</dd></div>
+        <div><dt>Regional mean FRP</dt><dd>{measure(statistics.frp?.mean, "MW")}</dd></div>
+      </dl>
+      <details className="baseline-archive-details">
+        <summary>Archive statistics and coverage</summary>
+        <dl className="baseline-metrics">
+          <div><dt>Days with detections</dt><dd>{measure(quality?.days_with_observations)}</dd></div>
+          <div><dt>Confirmed empty days</dt><dd>{measure(quality?.zero_observation_days)}</dd></div>
+          <div><dt>Unavailable days</dt><dd>{measure(quality?.unavailable_days)}</dd></div>
+          <div><dt>Records discarded during validation</dt><dd>{measure(quality?.discarded_observation_count)}</dd></div>
+          <div><dt>Median brightness</dt><dd>{measure(statistics.brightness_ti4?.median, "K")}</dd></div>
+          <div><dt>Maximum brightness</dt><dd>{measure(statistics.brightness_ti4?.max, "K")}</dd></div>
+          <div><dt>Median FRP</dt><dd>{measure(statistics.frp?.median, "MW")}</dd></div>
+          <div><dt>Maximum FRP</dt><dd>{measure(statistics.frp?.max, "MW")}</dd></div>
+        </dl>
+      </details>
+    </section>
+  );
+}
 
-  // Authoritative API States
-  const [summaryData, setSummaryData] = useState(null);
-  const [dailyData, setDailyData] = useState(null);
-  const [gridData, setGridData] = useState(null);
-  const [baselineRevision, setBaselineRevision] = useState(0);
-
-  // Daily Chart Metric & Hover
-  const [dailyMetric, setDailyMetric] = useState("count"); // "count" | "brightness" | "frp"
-  const [hoveredDay, setHoveredDay] = useState(null);
-
-  // Localized Grid Explorer
-  const [gridSearch, setGridSearch] = useState("");
-  const [highlightedCellId, setHighlightedCellId] = useState("grid_23.7_86.3");
-
-  // Anomaly Comparison for Event
-  const [eventsList, setEventsList] = useState([]);
-  const [selectedEventId, setSelectedEventId] = useState(() => {
-    if (initialEventId) return initialEventId.toUpperCase();
-    try {
-      const sp = new URLSearchParams(window.location.search);
-      const urlId = sp.get("event_id") || sp.get("eventId");
-      if (urlId) return urlId.toUpperCase();
-    } catch {
-      // ignore
-    }
-    return "EVT-000029";
-  });
-  const [anomalyData, setAnomalyData] = useState(null);
-  const [loadingAnomaly, setLoadingAnomaly] = useState(false);
-  const [anomalyError, setAnomalyError] = useState(null);
-
-  useEffect(() => {
-    if (initialEventId) {
-      setSelectedEventId(initialEventId.toUpperCase());
-    }
-  }, [initialEventId]);
-
-  useEffect(() => {
-    const handleUrlEvent = () => {
-      try {
-        const sp = new URLSearchParams(window.location.search);
-        const urlId = sp.get("event_id") || sp.get("eventId");
-        if (urlId) setSelectedEventId(urlId.toUpperCase());
-      } catch {
-        // ignore
-      }
-    };
-    window.addEventListener("popstate", handleUrlEvent);
-    return () => window.removeEventListener("popstate", handleUrlEvent);
-  }, []);
-
-  // 1. Fetch the baseline once per region or explicit refresh.
-  const fetchBaselineData = () => setBaselineRevision(revision => revision + 1);
-  useEffect(() => {
-    const controller = new AbortController();
-    const { signal } = controller;
-    setLoading(true);
-    setError(null);
-    setHoveredDay(null);
-    loadHistoricalBaseline(API_BASE, dataMode, signal).then(({ summary, daily, grid }) => {
-      if (signal.aborted) return;
-      setSummaryData(summary);
-      setDailyData(daily);
-      setGridData(grid);
-    }).catch(err => {
-      if (signal.aborted) return;
-      setSummaryData(null);
-      setDailyData(null);
-      setGridData(null);
-      setError(err.message);
-    }).finally(() => {
-      if (!signal.aborted) setLoading(false);
-    });
-    return () => controller.abort();
-  }, [dataMode, baselineRevision]);
-
-  // 2. Fetch Events for Anomaly Comparison Selector
-  useEffect(() => {
-    let active = true;
-    const modeParam = dataMode ? `?mode=${dataMode}` : "";
-    fetch(`${API_BASE}/events${modeParam}`)
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (active && Array.isArray(data?.events)) {
-          setEventsList(data.events);
-        }
-      })
-      .catch((err) => {
-        console.warn("Could not load events list for baseline comparison:", err);
-      });
-    return () => {
-      active = false;
-    };
-  }, [dataMode]);
-
-  // 3. Fetch Selected Event Anomaly Analysis
-  useEffect(() => {
-    if (!selectedEventId) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    setLoadingAnomaly(true);
-    setAnomalyData(null);
-    setAnomalyError(null);
-    const modeParam = dataMode ? `?mode=${encodeURIComponent(dataMode)}` : "";
-    const url = `${API_BASE}/events/${encodeURIComponent(selectedEventId)}/anomaly${modeParam}`;
-    fetchHistoricalData(url, "anomaly", { signal, includeUnavailable: true })
-      .then((data) => {
-        if (signal.aborted) return;
-        setAnomalyData(data);
-        if (data.grid_cell?.cell_id) setHighlightedCellId(data.grid_cell.cell_id);
-      })
-      .catch(err => { if (!signal.aborted) setAnomalyError(err.message); })
-      .finally(() => { if (!signal.aborted) setLoadingAnomaly(false); });
-    return () => controller.abort();
-  }, [selectedEventId, dataMode]);
-
-  // Daily Chart Calculations
-  const chartDays = useMemo(() => {
-    if (!dailyData || !Array.isArray(dailyData.days)) return [];
-    return dailyData.days;
-  }, [dailyData]);
-
-  const confirmedDays = chartDays.filter(day => day.status !== "unavailable");
-  const measurements = confirmedDays.map(day => {
-    if (dailyMetric === "count") return day.observation_count;
-    return (dailyMetric === "brightness" ? day.brightness_ti4 : day.frp)?.mean;
-  }).filter(Number.isFinite);
-  const maxChartValue = Math.max(...measurements, 1);
-  const minChartValue = dailyMetric === "brightness" && measurements.length ? Math.min(...measurements) : 0;
-  const peakDay = confirmedDays.reduce((peak, day) => !peak || day.observation_count > peak.observation_count ? day : peak, null);
-
-  // Grid Cells Filtered & Sorted
-  const displayCells = useMemo(() => {
-    if (!gridData || !Array.isArray(gridData.cells)) return [];
-    const query = gridSearch.trim().toLowerCase();
-    if (!query) {
-      // Top 8 cells by historical observation density
-      return [...gridData.cells]
-        .sort((a, b) => (b.observation_count || 0) - (a.observation_count || 0))
-        .slice(0, 8);
-    }
-    // Search by cell ID or coordinate
-    return gridData.cells
-      .filter((c) => {
-        const idMatch = c.cell_id?.toLowerCase().includes(query);
-        const latMatch = String(c.center_lat || "").includes(query);
-        const lonMatch = String(c.center_lon || "").includes(query);
-        return idMatch || latMatch || lonMatch;
-      })
-      .slice(0, 12);
-  }, [gridData, gridSearch]);
-
-  // Tab navigation triggers
-  const handleOpenEvaluation = (eventId) => {
-    window.dispatchEvent(
-      new CustomEvent("agnivision-inspect-event", { detail: { eventId } })
-    );
-    setTimeout(() => {
-      window.dispatchEvent(
-        new CustomEvent("agnivision-navigate-tab", { detail: "evaluation" })
-      );
-    }, 50);
-  };
-
-  const handleOpenTemporal = (eventId) => {
-    window.dispatchEvent(
-      new CustomEvent("agnivision-inspect-event", { detail: { eventId } })
-    );
-    setTimeout(() => {
-      window.dispatchEvent(
-        new CustomEvent("agnivision-navigate-tab", { detail: "temporal" })
-      );
-    }, 50);
-  };
-
-  // Render Loading State
-  if (loading) {
-    return (
-      <div className="history-view-container">
-        <div className="history-loading-container">
-          <div className="history-loading-spinner" />
-          <span>Retrieving NASA FIRMS historical baseline reference data…</span>
+function EventCatalog({ eventId, catalog, onSelectEvent }) {
+  const [input, setInput] = useState("");
+  const options = temporalCatalogOptions(catalog.events, eventId);
+  const listFailed = ["network-error", "invalid-response", "http-error"].includes(catalog.status);
+  return (
+    <>
+      <div className="baseline-controls baseline-event-controls">
+        <label>Event catalog
+          <select value={eventId} onChange={(event) => onSelectEvent(event.target.value)}>
+            <option value="">Select an event</option>
+            {options.map((event) => <option key={event.event_id} value={event.event_id}>
+              {event.event_id}{event.outsidePage ? " (selected)" : event.state ? " · " + event.state : ""}
+            </option>)}
+          </select>
+        </label>
+        <div className="baseline-pagination" aria-label="Event catalog pagination">
+          <button type="button" disabled={catalog.status === "loading" || catalog.page <= 1}
+            onClick={catalog.previousPage}>Previous</button>
+          <span>Page {catalog.page}{catalog.totalPages != null && " of " + catalog.totalPages}</span>
+          <button type="button" disabled={catalog.status === "loading" || catalog.page >= (catalog.totalPages ?? 1)}
+            onClick={catalog.nextPage}>Next</button>
         </div>
+        <form className="baseline-event-search" onSubmit={(event) => {
+          event.preventDefault();
+          const id = normalizeTemporalEventId(input);
+          if (id) { onSelectEvent(id); setInput(""); }
+        }}>
+          <label>Event ID
+            <input type="search" value={input} placeholder="EVT-000029" autoComplete="off" spellCheck={false}
+              onChange={(event) => setInput(event.target.value)} />
+          </label>
+          <button type="submit" disabled={!input.trim()}>Compare</button>
+        </form>
       </div>
-    );
+      {catalog.status === "loading" && <p className="baseline-muted" role="status">Loading event catalog.</p>}
+      {catalog.status === "empty" && <p className="baseline-muted" role="status">No events listed on this catalog page.</p>}
+      {listFailed && <p className="baseline-notice" role="status">The event catalog could not be loaded. You can still enter an event ID.{" "}
+        <button type="button" onClick={catalog.retry}>Retry catalog</button>
+      </p>}
+    </>
+  );
+}
+
+function CurrentEventMetrics({ data }) {
+  return <dl className="baseline-metrics">
+    <div><dt>Event detections</dt><dd>{measure(data.observation_count)}</dd></div>
+    <div><dt>Event observation days</dt><dd>{measure(data.observation_days)}</dd></div>
+    <div><dt>Event mean brightness</dt><dd>{measure(data.mean_brightness, "K")}</dd></div>
+    <div><dt>Event mean FRP</dt><dd>{measure(data.mean_frp, "MW")}</dd></div>
+  </dl>;
+}
+
+function Comparison({ anomaly, eventId, grid, onLocate }) {
+  const event = anomaly.current_metrics;
+  const reference = anomaly.baseline_metrics;
+  const changes = anomaly.comparisons;
+  const deviations = anomaly.standardized_deviation;
+  const rows = [
+    ["Mean brightness", event.mean_brightness, reference.mean_brightness, changes.brightness_difference,
+      changes.brightness_percent_difference, deviations?.brightness_z_score, "K"],
+    ["Mean FRP", event.mean_frp, reference.mean_frp, changes.frp_difference,
+      changes.frp_percent_difference, deviations?.frp_z_score, "MW"],
+  ];
+  const eventCell = anomaly.grid_cell?.cell_id;
+  const canLocate = grid?.cells.some((cell) => cell.cell_id === eventCell);
+  return (
+    <div className="baseline-comparison">
+      <div className="baseline-comparison-head">
+        <div>
+          <strong>{eventId}</strong>
+          <p>{anomaly.is_fallback ? "Regional fallback reference" : anomaly.baseline_scope === "0.1_degree_spatial_grid"
+            ? "Local grid reference" : "Historical reference"}{anomaly.baseline_source && " · " + anomaly.baseline_source}</p>
+        </div>
+        <span className="baseline-chip" data-interpretation={anomaly.interpretation}>
+          {interpretations[anomaly.interpretation] ?? anomaly.interpretation}
+        </span>
+      </div>
+      {anomaly.interpretation_summary && <p>{anomaly.interpretation_summary}</p>}
+      {anomaly.is_fallback && anomaly.fallback_reason && <p className="baseline-notice">{anomaly.fallback_reason}</p>}
+      <dl className="baseline-metrics baseline-comparison-coverage">
+        <div><dt>Reference period</dt><dd>{archivePeriod(anomaly.historical_reference_period)}</dd></div>
+        <div><dt>Event’s grid cell</dt><dd>{eventCell || "Unavailable"}{canLocate && (
+          <a className="baseline-inline-link" href="#baseline-grid" onClick={() => onLocate(eventCell)}>Inspect cell</a>
+        )}</dd></div>
+        <div><dt>Event observation days</dt><dd>{measure(event.observation_days)}</dd></div>
+        <div><dt>Detection count ratio</dt><dd>{measure(changes.observation_activity_ratio, "×")}</dd></div>
+      </dl>
+      <div className="baseline-table-scroll" role="region" aria-label="Event and reference comparison" tabIndex={0}>
+        <table className="baseline-table">
+          <thead><tr><th scope="col">Measurement</th><th scope="col">Selected event</th><th scope="col">Reference</th>
+            <th scope="col">Difference</th><th scope="col">Relative change</th><th scope="col">z-score</th></tr></thead>
+          <tbody>
+            {rows.map(([label, current, base, delta, percent, z, unit]) => <tr key={label}>
+              <th scope="row">{label}</th>
+              <td>{measure(current, unit)}</td><td>{measure(base, unit)}</td>
+              <td>{signedMeasure(delta, unit)}</td><td>{signedMeasure(percent, "%")}</td>
+              <td>{signedMeasure(z)}</td>
+            </tr>)}
+            <tr><th scope="row">Detections</th><td>{measure(event.observation_count)}</td>
+              <td>{measure(reference.observation_count)}</td><td colSpan={3}>Count ratio shown above</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      {deviations?.note && <p className="baseline-muted">{deviations.note}</p>}
+      <p className="baseline-muted">The detection ratio compares reported counts over the event and reference windows. The server supplies the differences and z-scores.</p>
+    </div>
+  );
+}
+
+export default function HistoryView({
+  initialEventId, dataMode = "india", onSelectEvent, onOpenTemporal, onOpenEvaluation,
+}) {
+  const [revision, setRevision] = useState(0);
+  const [gridQuery, setGridQuery] = useState("");
+  const [inspectedCell, setInspectedCell] = useState(null);
+  const eventId = normalizeTemporalEventId(initialEventId);
+  const catalog = useTemporalCatalog(dataMode);
+  const query = new URLSearchParams({ mode: dataMode });
+  const archive = apiBase + "/historical-baseline/";
+  const summary = useBaselineRead(archive + "summary?" + query, "summary", revision);
+  const ready = summary.status === "ready";
+  const daily = useBaselineRead(ready ? archive + "daily?" + query : null, "daily", revision);
+  const grid = useBaselineRead(ready ? archive + "grid?" + query : null, "grid", revision);
+  const comparison = useBaselineRead(ready && eventId
+    ? apiBase + "/events/" + encodeURIComponent(eventId) + "/anomaly?" + query : null, "anomaly", revision, eventId);
+
+  function reloadArchive() {
+    setRevision((previous) => previous + 1);
   }
 
-  // Render Error State
-  if (error || !summaryData) {
-    return (
-      <div className="history-view-container">
-        <BaselineUnavailable className="history-error-container" reason={error || "Historical baseline data is unavailable."}>
-          <button
-            type="button"
-            className="history-retry-btn"
-            onClick={fetchBaselineData}
-          >
-            Retry Connection
-          </button>
-        </BaselineUnavailable>
-      </div>
-    );
+  function locateCell(cellId) {
+    setInspectedCell({ mode: dataMode, cellId });
+    setGridQuery(cellId);
   }
-
-  // Authoritative values from API responses
-  const obsCount = summaryData.statistics.observation_count;
-  const periodText = formatDateRange(summaryData.period.start, summaryData.period.end);
-  const brightness = summaryData.statistics.brightness_ti4?.mean;
-  const frp = summaryData.statistics.frp?.mean;
-  const meanBrightness = brightness == null ? "Unrecorded" : `${brightness.toFixed(2)} K`;
-  const meanFrp = frp == null ? "Unrecorded" : `${frp.toFixed(2)} MW`;
-  const dataSource = summaryData.dataset_type || "NASA FIRMS Standard Processing";
-  const datasetCode = summaryData.dataset;
-  const populatedCellsCount = gridData?.total_populated_cells;
 
   return (
-    <div className="history-view-container">
-      <div className="history-content-wrapper">
-        {/* 1. HEADER */}
-        <header className="history-header">
-        <div className="history-header-left">
-          <div className="history-badge">
-            <span className="history-badge-dot" />
-            HISTORICAL BASELINE: ACTIVE
+    <main className="baseline-workspace" aria-labelledby="baseline-title">
+      <header className="baseline-header">
+        <div className="baseline-heading">
+          <span className="baseline-symbol"><DashboardIcon name="history" size={24} /></span>
+          <div>
+            <h1 id="baseline-title">Historical Baseline</h1>
+            <p>Explore archived satellite detections and compare an event with its historical reference.</p>
           </div>
-          <h1 className="history-title">Historical Baseline Analysis</h1>
-          <p className="history-subtitle">
-            30-day thermal reference baseline for anomaly evaluation.
-          </p>
         </div>
-
-        <button
-          type="button"
-          className="history-refresh-btn"
-          onClick={fetchBaselineData}
-          title="Refresh baseline metrics from backend"
-        >
-          <span>↻</span> Refresh
+        <button type="button" disabled={summary.status === "loading"} onClick={reloadArchive}>
+          <DashboardIcon name="refresh" size={16} /> Reload archive
         </button>
       </header>
 
-      {/* 2. STATUS CARD */}
-      <section className="history-status-card">
-        <div className="history-status-top">
-          <div className="history-status-title-group">
-            <span className="history-status-indicator" />
-            <h2 className="history-status-title">HISTORICAL BASELINE: ACTIVE</h2>
-          </div>
-          <span className="history-status-pill">
-            Status: Available
-          </span>
-        </div>
+      <nav className="baseline-nav" aria-label="Historical Baseline sections">
+        {ready && <a href="#baseline-trends"><DashboardIcon name="activity" /> Daily trends</a>}
+        <a href="#baseline-comparison"><DashboardIcon name="radar" /> Event comparison</a>
+        {ready && <a href="#baseline-grid"><DashboardIcon name="layers" /> Spatial grid</a>}
+        <a href="#baseline-methods"><DashboardIcon name="satellite" /> Provenance</a>
+      </nav>
 
-        <div className="history-status-details-grid">
-          <div className="history-status-field">
-            <span className="history-status-label">Status</span>
-            <span className="history-status-val highlight">Available</span>
-          </div>
-
-          <div className="history-status-field">
-            <span className="history-status-label">Source</span>
-            <span className="history-status-val">NASA FIRMS / VIIRS NOAA-20</span>
-          </div>
-
-          <div className="history-status-field">
-            <span className="history-status-label">Baseline Period</span>
-            <span className="history-status-val">{periodText}</span>
-          </div>
-
-          <div className="history-status-field">
-            <span className="history-status-label">Historical Observations</span>
-            <span className="history-status-val highlight">
-              {Number(obsCount).toLocaleString()}
-            </span>
-          </div>
-
-          <div className="history-status-field">
-            <span className="history-status-label">Reference Region</span>
-            <span className="history-status-val" style={{ color: "#38bdf8" }}>
-              {(() => {
-                const reg = summaryData?.monitoring_region || gridData?.monitoring_region;
-                if (reg?.name) {
-                  return `${reg.name} (${reg.west}°E–${reg.east}°E, ${reg.south}°N–${reg.north}°N)`;
-                }
-                return "All-India Coverage (67°E–98°E, 7°N–38°N)";
-              })()}
-            </span>
-          </div>
-        </div>
-      </section>
-
-      {/* 3. TOP DAILY BASELINE DATA & TREND CHART */}
-      <section className="history-chart-panel">
-        <div className="history-section-header">
-          <div className="history-section-title-wrap">
-            <h3>Daily Historical Baseline Trend {chartDays.length > 0 ? `(${chartDays.length} Days)` : ""}</h3>
-            <p>Daily thermal detection distribution across the June 2026 reference window</p>
-          </div>
-
-          {chartDays.length > 0 && (
-            <div className="history-chart-controls">
-              <button
-                type="button"
-                className={`history-tab-btn ${dailyMetric === "count" ? "active" : ""}`}
-                onClick={() => setDailyMetric("count")}
-              >
-                Observation Count
-              </button>
-              <button
-                type="button"
-                className={`history-tab-btn ${dailyMetric === "brightness" ? "active" : ""}`}
-                onClick={() => setDailyMetric("brightness")}
-              >
-                Mean Brightness (K)
-              </button>
-              <button
-                type="button"
-                className={`history-tab-btn ${dailyMetric === "frp" ? "active" : ""}`}
-                onClick={() => setDailyMetric("frp")}
-              >
-                Mean FRP (MW)
-              </button>
-            </div>
-          )}
-        </div>
-
-        {chartDays.length === 0 ? (
-          /* Empty State */
-          <div className="history-chart-empty">
-            <div style={{ fontSize: "28px" }}>📊</div>
-            <h4>No historical daily data available</h4>
-            <p>Daily observation records could not be loaded for the selected baseline window.</p>
-          </div>
-        ) : (
-          /* Validated Interactive Bar Chart */
-          <>
-            {/* Interactive Chart Tooltip */}
-            {hoveredDay && (
-              <div className="history-tooltip-card">
-                <span className="history-tooltip-title">
-                  {hoveredDay.date} (Day {chartDays.indexOf(hoveredDay) + 1})
-                </span>
-                <div className="history-tooltip-metrics">
-                  <span className="history-tooltip-metric">
-                    <strong>{historicalDayCount(hoveredDay)}</strong>
-                  </span>
-                  <span className="history-tooltip-metric">
-                    Mean Brightness: <strong>{hoveredDay.brightness_ti4?.mean == null ? "Unrecorded" : `${hoveredDay.brightness_ti4.mean.toFixed(2)} K`}</strong>
-                  </span>
-                  <span className="history-tooltip-metric">
-                    Max Brightness: <strong>{hoveredDay.brightness_ti4?.max == null ? "Unrecorded" : `${hoveredDay.brightness_ti4.max.toFixed(1)} K`}</strong>
-                  </span>
-                  <span className="history-tooltip-metric">
-                    Mean FRP: <strong>{hoveredDay.frp?.mean != null ? `${hoveredDay.frp.mean.toFixed(2)} MW` : "Unrecorded"}</strong>
-                  </span>
-                </div>
-              </div>
-            )}
-
-            {/* Bar Chart Visualization */}
-            <div className="history-chart-wrapper">
-              {chartDays.map((day, idx) => {
-                const val = dailyMetric === "count" ? day.observation_count :
-                  (dailyMetric === "brightness" ? day.brightness_ti4 : day.frp)?.mean;
-                const isMissing = day.status === "unavailable" || val == null;
-                let fillPercent = 0;
-                if (!isMissing && val > 0) {
-                  if (dailyMetric === "brightness") {
-                    const range = (maxChartValue - minChartValue) || 1;
-                    fillPercent = Math.max(8, Math.round(((val - minChartValue) / range) * 100));
-                  } else {
-                    fillPercent = Math.max(dailyMetric === "frp" ? 5 : 4, Math.round((val / maxChartValue) * 100));
-                  }
-                }
-
-                // Explicit pixel height inside 160px column container
-                const maxBarPx = 150;
-                const barHeightPx = fillPercent > 0 ? Math.max(4, Math.round((fillPercent / 100) * maxBarPx)) : 0;
-
-                const isHovered = hoveredDay?.date === day.date;
-                const totalDays = chartDays.length;
-                const showDateLabel = totalDays <= 7
-                  ? true
-                  : idx === 0 ||
-                    idx === Math.floor(totalDays / 4) ||
-                    idx === Math.floor(totalDays / 2) ||
-                    idx === Math.floor((3 * totalDays) / 4) ||
-                    idx === totalDays - 1;
-
-                return (
-                  <div
-                    key={day.date}
-                    className={`history-bar-col ${isHovered ? "selected" : ""}`}
-                    onMouseEnter={() => setHoveredDay(day)}
-                    onMouseLeave={() => setHoveredDay(null)}
-                    onClick={() => setHoveredDay(hoveredDay?.date === day.date ? null : day)}
-                    tabIndex={0}
-                    onFocus={() => setHoveredDay(day)}
-                    role="button"
-                    aria-label={`${day.date}: ${historicalDayCount(day)}`}
-                  >
-                    <div
-                      className="history-bar-fill"
-                      style={{
-                        height: `${barHeightPx}px`,
-                        minHeight: isMissing || barHeightPx > 0 ? "4px" : "0px",
-                        backgroundColor: isMissing
-                          ? "transparent"
-                          : dailyMetric === "frp"
-                          ? "#f59e0b"
-                          : dailyMetric === "brightness"
-                          ? "#38bdf8"
-                          : "#3b82f6",
-                        border: isMissing ? "1px dashed rgba(148, 163, 184, 0.4)" : "none"
-                      }}
-                    />
-                    {showDateLabel && (
-                      <span className="history-bar-date-label">
-                        {day.date.slice(5)}
-                      </span>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* Summary Row */}
-            <div className="history-chart-summary-row">
-              <div className="history-summary-item">
-                <span>Total Window Observations</span>
-                <span>{Number(obsCount).toLocaleString()}</span>
-              </div>
-              <div className="history-summary-item">
-                <span>Daily Mean Count</span>
-                <span>{confirmedDays.length ? `${(obsCount / confirmedDays.length).toFixed(1)} obs/day` : "Unavailable"}</span>
-              </div>
-              <div className="history-summary-item">
-                <span>Peak Day</span>
-                <span>
-                  {peakDay ? `${peakDay.date} (${peakDay.observation_count} obs)` : "Unavailable"}
-                </span>
-              </div>
-              <div className="history-summary-item">
-                <span>Quality Validated Days</span>
-                <span>{confirmedDays.length} / {chartDays.length} ({Math.round(100 * confirmedDays.length / chartDays.length)}%)</span>
-              </div>
-            </div>
-          </>
-        )}
-      </section>
-
-      {/* 4. BASELINE OVERVIEW CARDS (KPI CARDS BELOW THE CHART) */}
-      <section className="history-overview-grid">
-        <div className="history-metric-card">
-          <div className="history-metric-header">
-            <span className="history-metric-title">Historical Observations</span>
-            <span className="history-metric-icon">📊</span>
-          </div>
-          <div className="history-metric-value">{Number(obsCount).toLocaleString()}</div>
-          <span className="history-metric-subtext">30-day validated FIRMS detections</span>
-        </div>
-
-        <div className="history-metric-card">
-          <div className="history-metric-header">
-            <span className="history-metric-title">Baseline Period</span>
-            <span className="history-metric-icon">📅</span>
-          </div>
-          <div className="history-metric-value" style={{ fontSize: "20px", paddingTop: "4px" }}>
-            {periodText}
-          </div>
-          <span className="history-metric-subtext">Standard Processing 30-day window</span>
-        </div>
-
-        <div className="history-metric-card">
-          <div className="history-metric-header">
-            <span className="history-metric-title">Regional Mean Brightness</span>
-            <span className="history-metric-icon">🌡</span>
-          </div>
-          <div className="history-metric-value">{meanBrightness}</div>
-          <span className="history-metric-subtext">Regional mean FRP: {meanFrp}</span>
-        </div>
-
-        <div className="history-metric-card">
-          <div className="history-metric-header">
-            <span className="history-metric-title">Data Source</span>
-            <span className="history-metric-icon">🛰</span>
-          </div>
-          <div className="history-metric-value" style={{ fontSize: "17px", paddingTop: "5px" }}>
-            {datasetCode}
-          </div>
-          <span className="history-metric-subtext">{dataSource}</span>
-        </div>
-      </section>
-
-      {/* 5. PURPOSE EXPLANATION */}
-      <section className="history-purpose-box">
-        <div className="history-purpose-header">
-          <span>ℹ</span> Baseline Reference Objective
-        </div>
-        <p className="history-purpose-text">
-          This baseline provides historical context for comparing current thermal events against previously observed thermal activity in the same region.
-        </p>
-        <div className="history-purpose-bullets">
-          <div className="history-purpose-item">
-            <span className="history-purpose-bullet-icon">▸</span>
-            <span>Establishes 30-day statistical radiance thresholds for normal environmental background.</span>
-          </div>
-          <div className="history-purpose-item">
-            <span className="history-purpose-bullet-icon">▸</span>
-            <span>Distinguishes recurring industrial thermal emitters from sudden localized anomalies.</span>
-          </div>
-          <div className="history-purpose-item">
-            <span className="history-purpose-bullet-icon">▸</span>
-            <span>Provides localized 0.1° grid context without relying on synthetic or interpolated records.</span>
-          </div>
-        </div>
-      </section>
-
-      {/* 6. LOCALIZED 0.1° GRID BASELINE */}
-      {gridData && (
-        <section className="history-section-panel">
-          <div className="history-section-header">
-            <div className="history-section-title-wrap">
-              <h3>Localized 0.1° Spatial Grid Baseline ({populatedCellsCount} Populated Cells)</h3>
-              <p>
-                Spatial grid partitions (0.1° ≈ 11 km) for region: {gridData.monitoring_region?.name || "All-India Coverage"} ({gridData.monitoring_region?.west ?? 67}°E–{gridData.monitoring_region?.east ?? 98}°E, {gridData.monitoring_region?.south ?? 7}°N–{gridData.monitoring_region?.north ?? 38}°N)
-              </p>
-            </div>
-
-            <div className="history-grid-controls">
-              <input
-                type="text"
-                className="history-search-input"
-                placeholder="Search cell ID (e.g. grid_23.7_86.3) or lat/lon..."
-                value={gridSearch}
-                onChange={(e) => setGridSearch(e.target.value)}
-              />
-              <button
-                type="button"
-                className="history-refresh-btn"
-                onClick={() => setGridSearch("grid_23.7_86.3")}
-              >
-                Show EVT-000029 Cell
-              </button>
-            </div>
-          </div>
-
-          <div className="history-grid-table-container">
-            <table className="history-grid-table">
-              <thead>
-                <tr>
-                  <th>Cell ID</th>
-                  <th>Center Coordinates</th>
-                  <th>Bounds (Lat / Lon)</th>
-                  <th>Historical FIRMS Observations</th>
-                  <th>Mean Brightness (K)</th>
-                  <th>Median Brightness (K)</th>
-                  <th>Mean FRP (MW)</th>
-                  <th>Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                {displayCells.map((cell) => {
-                  const isTarget = cell.cell_id === highlightedCellId;
-                  return (
-                    <tr
-                      key={cell.cell_id}
-                      className={isTarget ? "highlighted" : ""}
-                    >
-                      <td>
-                        <span className="history-cell-badge">{cell.cell_id}</span>
-                      </td>
-                      <td>
-                        {cell.center_lat?.toFixed(2)}°N, {cell.center_lon?.toFixed(2)}°E
-                      </td>
-                      <td>
-                        [{cell.lat_min?.toFixed(1)}–{cell.lat_max?.toFixed(1)}°N, {cell.lon_min?.toFixed(1)}–{cell.lon_max?.toFixed(1)}°E]
-                      </td>
-                      <td>
-                        <strong>{cell.observation_count}</strong>
-                      </td>
-                      <td>{cell.mean_bright_ti4?.toFixed(2)} K</td>
-                      <td>{cell.median_bright_ti4?.toFixed(2)} K</td>
-                      <td>{cell.mean_frp?.toFixed(2)} MW</td>
-                      <td>
-                        <button
-                          type="button"
-                          className="history-tab-btn active"
-                          onClick={() => setHighlightedCellId(cell.cell_id)}
-                        >
-                          {isTarget ? "Active Grid" : "Select"}
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </section>
+      {summary.status === "loading" && <p className="baseline-notice" role="status">Loading the archive summary.</p>}
+      {(summary.status === "error" || summary.status === "unavailable") && (
+        <BaselineUnavailable className="baseline-notice" reason={summary.reason}>
+          <button type="button" onClick={reloadArchive}>Retry archive</button>
+        </BaselineUnavailable>
       )}
+      {ready && <ArchiveOverview summary={summary.data} grid={grid.data} />}
 
-      {/* 7. PRESERVE & INTEGRATE EVENT ANOMALY COMPARISON */}
-      <section className="history-anomaly-card">
-        <div className="history-anomaly-header">
-          <div className="history-section-title-wrap">
-            <h3 style={{ margin: 0, fontSize: "16px", fontWeight: 700, color: "#f8fafc" }}>
-              Event-vs-Baseline Anomaly Comparison
-            </h3>
-            <p style={{ margin: "2px 0 0 0", fontSize: "12px", color: "#94a3b8" }}>
-              Evaluate persistent thermal event observations against the localized 0.1° historical reference
-            </p>
-          </div>
+      {ready && <section id="baseline-trends" className="baseline-panel" aria-labelledby="baseline-trend-title" tabIndex={-1}>
+        <h2 id="baseline-trend-title">Daily trends</h2>
+        <p>Inspect reported measurements and archive coverage for each UTC day.</p>
+        {daily.status === "ready"
+          ? <HistoricalBaselineTrend days={daily.data.days} period={summary.data.period} />
+          : <ReadState request={daily} label="daily archive" />}
+      </section>}
 
-          <div className="history-event-selector-wrap">
-            <span style={{ fontSize: "12px", color: "#94a3b8", fontWeight: 600 }}>Select Event:</span>
-            <select
-              className="history-event-select"
-              value={selectedEventId}
-              onChange={(e) => setSelectedEventId(e.target.value)}
-            >
-              {eventsList.length > 0 ? (
-                <>
-                  {!eventsList.some((ev) => ev.event_id === selectedEventId) && (
-                    <option key={selectedEventId} value={selectedEventId}>
-                      {selectedEventId} (Selected Event)
-                    </option>
-                  )}
-                  {eventsList.map((ev) => (
-                    <option key={ev.event_id} value={ev.event_id}>
-                      {ev.event_id} ({ev.observation_count} obs - {ev.state || "Active"})
-                    </option>
-                  ))}
-                </>
-              ) : (
-                <option value={selectedEventId}>{selectedEventId}</option>
-              )}
-            </select>
-          </div>
-        </div>
-
-        {loadingAnomaly ? (
-          <div style={{ padding: "20px", textAlign: "center", color: "#94a3b8" }}>
-            Computing statistical deviation against localized baseline…
-          </div>
-        ) : anomalyError ? (
-          <BaselineUnavailable className="history-error-container" reason={anomalyError} />
-        ) : anomalyData?.status === "UNAVAILABLE" ? (
-          <div
-            style={{
-              marginTop: "12px",
-              padding: "16px",
-              background: "rgba(15, 23, 42, 0.6)",
-              border: "1px solid rgba(234, 179, 8, 0.3)",
-              borderRadius: "8px"
-            }}
-          >
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                flexWrap: "wrap",
-                gap: "10px",
-                marginBottom: "10px"
-              }}
-            >
-              <div>
-                <strong style={{ color: "#f8fafc", fontSize: "14px" }}>
-                  {anomalyData?.event_id || selectedEventId} Baseline Evaluation
-                </strong>
-                <span style={{ fontSize: "12px", color: "#94a3b8", marginLeft: "10px" }}>
-                  Spatial Scope: <span style={{ color: "#eab308", fontWeight: 600 }}>Unavailable</span>
-                </span>
-              </div>
-              <span
-                className="history-interpretation-pill"
-                style={{
-                  background: "rgba(234, 179, 8, 0.15)",
-                  color: "#facc15",
-                  border: "1px solid rgba(234, 179, 8, 0.4)"
-                }}
-              >
-                ● {anomalyData.interpretation || "INSUFFICIENT BASELINE"}
-              </span>
-            </div>
-
-            <p style={{ margin: "0 0 14px 0", fontSize: "13px", color: "#cbd5e1", lineHeight: 1.5 }}>
-              {anomalyData?.reason ||
-                `Spatial historical baseline unavailable (event centroid lies outside the ${summaryData?.monitoring_region?.name || "active"} monitoring region). Localized grid baseline and z-score anomaly metrics are not computed to prevent synthetic or fabricated comparisons.`}
-            </p>
-
-            {anomalyData?.current_metrics && (
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))",
-                  gap: "10px",
-                  marginBottom: "14px",
-                  padding: "12px",
-                  background: "rgba(30, 41, 59, 0.5)",
-                  borderRadius: "6px",
-                  border: "1px solid rgba(148, 163, 184, 0.15)"
-                }}
-              >
-                <div>
-                  <div style={{ fontSize: "11px", color: "#94a3b8", textTransform: "uppercase" }}>Current Event Obs</div>
-                  <div style={{ fontSize: "15px", fontWeight: 700, color: "#38bdf8" }}>
-                    {anomalyData.current_metrics.observation_count ?? "—"}
-                  </div>
-                </div>
-                <div>
-                  <div style={{ fontSize: "11px", color: "#94a3b8", textTransform: "uppercase" }}>Mean Brightness</div>
-                  <div style={{ fontSize: "15px", fontWeight: 700, color: "#f8fafc" }}>
-                    {anomalyData.current_metrics.mean_brightness?.toFixed(2) ?? "—"} K
-                  </div>
-                </div>
-                <div>
-                  <div style={{ fontSize: "11px", color: "#94a3b8", textTransform: "uppercase" }}>Mean FRP</div>
-                  <div style={{ fontSize: "15px", fontWeight: 700, color: "#f8fafc" }}>
-                    {anomalyData.current_metrics.mean_frp?.toFixed(2) ?? "—"} MW
-                  </div>
-                </div>
-                <div>
-                  <div style={{ fontSize: "11px", color: "#94a3b8", textTransform: "uppercase" }}>Active Days</div>
-                  <div style={{ fontSize: "15px", fontWeight: 700, color: "#f8fafc" }}>
-                    {anomalyData.current_metrics.observation_days ?? 1}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            <div className="history-anomaly-action-bar" style={{ marginTop: "10px" }}>
-              <button
-                type="button"
-                className="history-nav-action-btn"
-                onClick={() => handleOpenEvaluation(anomalyData?.event_id || selectedEventId)}
-              >
-                Inspect in Event Evaluation Workspace →
-              </button>
-              <button
-                type="button"
-                className="history-nav-action-btn secondary"
-                onClick={() => handleOpenTemporal(anomalyData?.event_id || selectedEventId)}
-              >
-                Inspect in Temporal Explorer →
-              </button>
-            </div>
-          </div>
-        ) : anomalyData ? (
-          <>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "10px" }}>
-              <div>
-                <strong style={{ color: "#f8fafc", fontSize: "14px" }}>
-                  {anomalyData.event_id} Baseline Evaluation
-                </strong>
-                <span style={{ fontSize: "12px", color: "#94a3b8", marginLeft: "10px" }}>
-                  Cell: <span className="history-cell-badge">{anomalyData.grid_cell?.cell_id || "grid_23.7_86.3"}</span>
-                </span>
-              </div>
-
-              <span
-                className={`history-interpretation-pill ${
-                  anomalyData.interpretation === "WITHIN_BASELINE"
-                    ? "within"
-                    : anomalyData.interpretation === "ELEVATED"
-                    ? "elevated"
-                    : "highly_elevated"
-                }`}
-              >
-                ● {anomalyData.interpretation?.replace(/_/g, " ") || "WITHIN BASELINE"}
-              </span>
-            </div>
-
-            <p style={{ margin: "0", fontSize: "13px", color: "#cbd5e1" }}>
-              {anomalyData.interpretation_summary ||
-                "Thermal measurements are within historical statistical baseline variance."}
-            </p>
-
-            <div className="history-anomaly-metrics-grid">
-              {/* Brightness comparison */}
-              <div className="history-anomaly-metric-box">
-                <div className="history-box-label">
-                  <span>Mean Brightness</span>
-                  <span>z = {anomalyData.standardized_deviation?.brightness_z_score ?? "0.00"}σ</span>
-                </div>
-                <div className="history-box-vals">
-                  <span className="history-box-cur">
-                    {anomalyData.current_metrics?.mean_brightness?.toFixed(2) ?? "—"} K
-                  </span>
-                  <span className="history-box-base">
-                    Baseline: {anomalyData.baseline_metrics?.mean_brightness?.toFixed(2) ?? "—"} K
-                  </span>
-                </div>
-                <div className="history-box-diff">
-                  <span style={{ color: "#94a3b8" }}>Difference:</span>
-                  <span
-                    className={`history-diff-val ${
-                      (anomalyData.comparisons?.brightness_difference || 0) <= 0
-                        ? "negative"
-                        : "positive"
-                    }`}
-                  >
-                    {anomalyData.comparisons?.brightness_difference > 0 ? "+" : ""}
-                    {anomalyData.comparisons?.brightness_difference?.toFixed(2)} K (
-                    {anomalyData.comparisons?.brightness_percent_difference > 0 ? "+" : ""}
-                    {anomalyData.comparisons?.brightness_percent_difference?.toFixed(2)}%)
-                  </span>
-                </div>
-              </div>
-
-              {/* FRP comparison */}
-              <div className="history-anomaly-metric-box">
-                <div className="history-box-label">
-                  <span>Mean FRP</span>
-                  <span>z = {anomalyData.standardized_deviation?.frp_z_score ?? "0.00"}σ</span>
-                </div>
-                <div className="history-box-vals">
-                  <span className="history-box-cur">
-                    {anomalyData.current_metrics?.mean_frp?.toFixed(2) ?? "—"} MW
-                  </span>
-                  <span className="history-box-base">
-                    Baseline: {anomalyData.baseline_metrics?.mean_frp?.toFixed(2) ?? "—"} MW
-                  </span>
-                </div>
-                <div className="history-box-diff">
-                  <span style={{ color: "#94a3b8" }}>Difference:</span>
-                  <span
-                    className={`history-diff-val ${
-                      (anomalyData.comparisons?.frp_difference || 0) <= 0
-                        ? "negative"
-                        : "positive"
-                    }`}
-                  >
-                    {anomalyData.comparisons?.frp_difference > 0 ? "+" : ""}
-                    {anomalyData.comparisons?.frp_difference?.toFixed(2)} MW (
-                    {anomalyData.comparisons?.frp_percent_difference > 0 ? "+" : ""}
-                    {anomalyData.comparisons?.frp_percent_difference?.toFixed(2)}%)
-                  </span>
-                </div>
-              </div>
-
-              {/* Activity ratio */}
-              <div className="history-anomaly-metric-box">
-                <div className="history-box-label">
-                  <span>Observation Activity Ratio</span>
-                  <span>Density Comparison</span>
-                </div>
-                <div className="history-box-vals">
-                  <span className="history-box-cur">
-                    {anomalyData.comparisons?.observation_activity_ratio?.toFixed(2) ?? "—"}×
-                  </span>
-                  <span className="history-box-base">
-                    {anomalyData.current_metrics?.observation_count ?? "—"} cur /{" "}
-                    {anomalyData.baseline_metrics?.observation_count ?? "—"} base
-                  </span>
-                </div>
-                <div className="history-box-diff">
-                  <span style={{ color: "#94a3b8" }}>Coverage Span:</span>
-                  <span style={{ color: "#e2e8f0", fontWeight: 600 }}>
-                    {anomalyData.current_metrics?.observation_days ?? 5} active days
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            <div className="history-anomaly-action-bar">
-              <button
-                type="button"
-                className="history-nav-action-btn"
-                onClick={() => handleOpenEvaluation(anomalyData.event_id)}
-              >
-                Inspect in Event Evaluation Workspace →
-              </button>
-              <button
-                type="button"
-                className="history-nav-action-btn secondary"
-                onClick={() => handleOpenTemporal(anomalyData.event_id)}
-              >
-                Inspect in Temporal Explorer →
-              </button>
-            </div>
-          </>
-        ) : (
-          <div style={{ padding: "16px", color: "#94a3b8", fontSize: "13px" }}>
-            Select an event above to compare current observations with the historical baseline.
+      <section id="baseline-comparison" className="baseline-panel" aria-labelledby="baseline-comparison-title" tabIndex={-1}>
+        <h2 id="baseline-comparison-title">Event comparison</h2>
+        <p>Compare a persistent event with the historical measurements available for its location.</p>
+        <EventCatalog eventId={eventId} catalog={catalog} onSelectEvent={onSelectEvent} />
+        {!eventId && <p className="baseline-notice">Select an event from the catalog or enter its ID.</p>}
+        {eventId && !ready && <p className="baseline-notice">The comparison requires a confirmed archive summary.</p>}
+        {comparison.status !== "ready" && <ReadState request={comparison} label="event comparison" />}
+        {comparison.status === "unavailable" && comparison.data.current_metrics && (
+          <div className="baseline-event-only"><strong>Reported event measurements</strong>
+            <CurrentEventMetrics data={comparison.data.current_metrics} />
           </div>
         )}
+        {comparison.status === "ready" && <Comparison anomaly={comparison.data} eventId={eventId} grid={grid.data} onLocate={locateCell} />}
+        {eventId && <div className="baseline-actions" aria-label="Open selected event">
+          {onOpenEvaluation && <button type="button" onClick={() => onOpenEvaluation(eventId)}>Open Event Evaluation</button>}
+          {onOpenTemporal && <button type="button" onClick={() => onOpenTemporal(eventId)}>Open Temporal Explorer</button>}
+        </div>}
       </section>
 
-      {/* 8. PROVENANCE & LIMITATIONS */}
-      <section className="history-limitations-box">
-        <div className="history-limitations-header">
-          <span>⚖</span> Provenance &amp; Scientific Limitations
-        </div>
-        <p className="history-limitations-quote">
-          &ldquo;Historical baseline data is used as contextual evidence. It does not by itself determine the cause or classification of a thermal event.&rdquo;
-        </p>
-        <ul className="history-limitations-list">
-          <li>
-            <strong>Archival Baseline Period:</strong> Reference window represents NASA Standard Processing (SP) archival latency (~2.5 months), covering June 1–30, 2026.
-          </li>
-          <li>
-            <strong>Spatial Scope:</strong> 0.1° grid (~11 km) provides regional environmental background rather than sub-pixel fire perimeters.
-          </li>
-          <li>
-            <strong>Deterministic Evaluation:</strong> Baseline comparisons use strictly defined deterministic z-score and percentage deviation calculations, not machine learning models or probabilistic confidence scores.
-          </li>
+      {ready && <section id="baseline-grid" className="baseline-panel" aria-labelledby="baseline-grid-title" tabIndex={-1}>
+        <h2 id="baseline-grid-title">Spatial grid</h2>
+        <p>Browse cells with archived detections{Number.isFinite(grid.data?.grid_resolution_deg)
+          ? " at " + grid.data.grid_resolution_deg + "° resolution." : "."}</p>
+        {grid.status === "ready" ? (
+          <HistoricalBaselineGrid grid={grid.data} query={gridQuery} onChangeQuery={setGridQuery}
+            inspectedId={inspectedCell?.mode === dataMode ? inspectedCell.cellId : null}
+            onInspect={(cellId) => setInspectedCell({ mode: dataMode, cellId })}
+            eventCellId={comparison.data?.grid_cell?.cell_id} />
+        ) : <ReadState request={grid} label="spatial grid" />}
+      </section>}
+
+      <section id="baseline-methods" className="baseline-panel baseline-methods" aria-labelledby="baseline-method-title" tabIndex={-1}>
+        <h2 id="baseline-method-title">Provenance and interpretation</h2>
+        <ul>
+          <li>The reference uses NASA FIRMS Standard Processing archive data. Coverage and dates are reported by the archive service.</li>
+          <li>Confirmed empty days count as zero detections. Unavailable days and unreported thermal measurements remain missing.</li>
+          <li>The server computes event comparisons using observed measurements and a local cell or documented regional fallback.</li>
+          <li>Historical departures provide context for satellite detections. Establishing the physical source requires independent evidence.</li>
         </ul>
       </section>
-    </div>
-  </div>
-);
+    </main>
+  );
 }
-

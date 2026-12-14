@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { fetchFIRMSHotspots, fetchFIRMSClusters } from "../api/firmsApi.js";
 import {
   formatISODate,
@@ -41,6 +41,7 @@ export function generateDateSequence(startDate, endDate) {
 export function useFIRMSHotspots({
   initialPreset = "10D",
   externalDateRange = null,
+  initialPlaybackDate = null,
   bbox = null,
   satellite = null,
   source = null,
@@ -78,7 +79,9 @@ export function useFIRMSHotspots({
   }, [externalDateRange?.startDate, externalDateRange?.endDate, externalDateRange?.preset]);
 
   // Playback timeline state (Stage 2B)
-  const [playbackDate, setPlaybackDate] = useState(initialRange.startDate);
+  const [playbackDate, setPlaybackDate] = useState(() =>
+    initialPlaybackDate && initialPlaybackDate >= initialRange.startDate && initialPlaybackDate <= initialRange.endDate
+      ? initialPlaybackDate : initialRange.startDate);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackSpeedMs, setPlaybackSpeedMs] = useState(initialSpeedMs);
 
@@ -87,12 +90,16 @@ export function useFIRMSHotspots({
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [clusterError, setClusterError] = useState(null);
+  const [loadedDate, setLoadedDate] = useState(null);
 
   const [refetchIndex, setRefetchIndex] = useState(0);
   const abortControllerRef = useRef(null);
 
   // Computed sequence of dates in the active range
-  const playbackDates = generateDateSequence(startDate, endDate);
+  const playbackDates = useMemo(() => generateDateSequence(startDate, endDate), [startDate, endDate]);
+  const activeDate = playbackDate || startDate;
+  const awaitingDate = loadedDate !== activeDate;
 
   // Reconcile playback date whenever startDate or endDate changes
   useEffect(() => {
@@ -201,7 +208,7 @@ export function useFIRMSHotspots({
   // Playback advancement timer
   useEffect(() => {
     if (!isPlaying) return;
-    if (loading) return; // Wait for current day's fetch to finish
+    if (loading || awaitingDate) return; // Wait for current day's fetch to finish
 
     const currIdx = playbackDates.indexOf(playbackDate);
     if (currIdx >= playbackDates.length - 1 || currIdx === -1) {
@@ -215,7 +222,7 @@ export function useFIRMSHotspots({
     }, playbackSpeedMs);
 
     return () => clearTimeout(timer);
-  }, [isPlaying, loading, playbackDate, playbackDates, playbackSpeedMs]);
+  }, [isPlaying, loading, awaitingDate, playbackDate, playbackDates, playbackSpeedMs]);
 
   // Retry action
   const retry = useCallback(() => {
@@ -225,7 +232,7 @@ export function useFIRMSHotspots({
   // Fetch FIRMS hotspots for the ACTIVE PLAYBACK DATE
   // GET /api/v1/hotspots?start_date=selected_day&end_date=selected_day
   useEffect(() => {
-    const queryDate = playbackDate || startDate;
+    const queryDate = activeDate;
     if (!queryDate) {
       return;
     }
@@ -240,6 +247,7 @@ export function useFIRMSHotspots({
     let isCancelled = false;
     setLoading(true);
     setError(null);
+    setClusterError(null);
 
     async function loadData() {
       try {
@@ -281,12 +289,12 @@ export function useFIRMSHotspots({
           }
         }
 
-        if (clusterRes.status === "fulfilled") {
-          setClusters(clusterRes.value.clusters || []);
+        if (clusterRes.status === "fulfilled" && Array.isArray(clusterRes.value?.clusters)) {
+          setClusters(clusterRes.value.clusters);
         } else {
           const cErr = clusterRes.reason;
           if (cErr?.name !== "AbortError") {
-            console.warn("useFIRMSClusters error:", cErr);
+            setClusterError("Cluster data is unavailable.");
             setClusters([]);
           }
         }
@@ -297,12 +305,14 @@ export function useFIRMSHotspots({
         if (!isCancelled) {
           console.error("useFIRMSHotspots unexpected error:", err);
           setError(err.message || "Unable to load FIRMS data.");
+          setClusterError("Cluster data is unavailable.");
           setHotspots([]);
           setClusters([]);
           setTotal(0);
         }
       } finally {
         if (!isCancelled && !controller.signal.aborted) {
+          setLoadedDate(queryDate);
           setLoading(false);
         }
       }
@@ -314,14 +324,16 @@ export function useFIRMSHotspots({
       isCancelled = true;
       controller.abort();
     };
-  }, [playbackDate, startDate, bbox, satellite, source, refetchIndex]);
+  }, [activeDate, bbox, satellite, source, refetchIndex]);
 
   return {
     hotspots,
     clusters,
     total,
-    loading,
+    loading: loading || awaitingDate,
     error,
+    clusterError,
+    loadedDate,
     startDate,
     endDate,
     playbackDate,

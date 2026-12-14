@@ -1,17 +1,11 @@
 import React, { useState, useMemo, useEffect } from "react";
 import HumanVerificationPanel from "./HumanVerificationPanel.jsx";
+import { mapCoordinates, RISK_COLORS } from "../utils/geoMapView.js";
+import { observationAcquisitionLabels } from "../utils/temporalExplorer.js";
+import { readTemporalNumber } from "../utils/temporalExplorerView.js";
 
 function num(value, fallback = 0) {
-  const n = Number(value);
-  return Number.isFinite(n) ? n : fallback;
-}
-
-function formatTime(value) {
-  if (!value) return "N/A";
-  const str = String(value).padStart(4, "0");
-  const hh = str.slice(0, 2);
-  const mm = str.slice(2, 4);
-  return `${hh}:${mm} UTC`;
+  return readTemporalNumber(value) ?? fallback;
 }
 
 function confidenceLabel(value) {
@@ -19,7 +13,7 @@ function confidenceLabel(value) {
   if (v === "l" || v === "low") return "Low";
   if (v === "n" || v === "nominal") return "Nominal";
   if (v === "h" || v === "high") return "High";
-  return "Nominal";
+  return "Unavailable";
 }
 
 function haversineMeters(lat1, lon1, lat2, lon2) {
@@ -43,19 +37,6 @@ function formatDist(meters) {
   return `${Math.round(meters)} m`;
 }
 
-function riskColor(level) {
-  switch (String(level || "").toLowerCase()) {
-    case "critical":
-      return "#dc2626";
-    case "high":
-      return "#ea580c";
-    case "moderate":
-      return "#d97706";
-    default:
-      return "#16a34a";
-  }
-}
-
 export default function IncidentInspectionDrawer({
   selectedFire,
   fires = [],
@@ -76,8 +57,8 @@ export default function IncidentInspectionDrawer({
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [detailedGeo, setDetailedGeo] = useState(null);
 
-  const lat = num(selectedFire?.latitude, null);
-  const lon = num(selectedFire?.longitude, null);
+  const point = mapCoordinates(selectedFire?.latitude, selectedFire?.longitude);
+  const { lat = null, lon = null } = point ?? {};
 
   // Calculate Observation ID from list index
   const obsIndex = useMemo(() => {
@@ -164,9 +145,9 @@ export default function IncidentInspectionDrawer({
   useEffect(() => {
     setDetailedGeo(null);
     if (!selectedFire) return;
-    const plat = num(selectedFire?.latitude, null);
-    const plon = num(selectedFire?.longitude, null);
-    if (plat === null || plon === null) return;
+    const localPoint = mapCoordinates(selectedFire.latitude, selectedFire.longitude);
+    if (!localPoint) return;
+    const { lat: plat, lon: plon } = localPoint;
 
     const existing = selectedFire?.geographic_validation;
     if (
@@ -189,7 +170,7 @@ export default function IncidentInspectionDrawer({
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (isMounted && data && (data.state || data.district || data.city)) {
-          setDetailedGeo(data);
+          setDetailedGeo({ lat: plat, lon: plon, data });
         }
       })
       .catch(() => {});
@@ -203,22 +184,19 @@ export default function IncidentInspectionDrawer({
   if (!selectedFire) return null;
 
   // Geographic validation fields formatting
-  const effectiveGeo = detailedGeo || selectedFire?.geographic_validation;
-  const domain = effectiveGeo?.domain || selectedFire?.domain || "LAND";
+  const effectiveGeo = point && detailedGeo?.lat === point.lat && detailedGeo.lon === point.lon
+    ? detailedGeo.data : selectedFire.geographic_validation;
+  const domain = effectiveGeo?.domain || selectedFire?.domain || "UNKNOWN_UNRESOLVED";
   const state = effectiveGeo?.state || selectedFire?.state;
   const district = effectiveGeo?.district || selectedFire?.district;
   const city = effectiveGeo?.city || selectedFire?.city;
-  const source =
-    effectiveGeo?.source ||
-    (district || city
-      ? "NOAA GLOBE / Natural Earth / OpenStreetMap"
-      : "NOAA GLOBE 1km Land Mask / Natural Earth");
+  const source = effectiveGeo?.source;
 
   let displayDomain = "LAND";
   let displayState = state || "Not applicable";
   let displayDistrict = district || "Not applicable";
   let displayCity = city || "Not applicable";
-  let displaySource = source;
+  let displaySource = source || "Not reported";
 
   if (domain === "OFFSHORE_MARINE") {
     displayDomain = "OFFSHORE MARINE";
@@ -254,21 +232,24 @@ export default function IncidentInspectionDrawer({
       ? "Night"
       : dayNightVal || "N/A";
 
-  const riskLevelText = String(selectedFire?.risk_level || "Low");
-  const rColor = riskColor(riskLevelText);
+  const riskLevelText = String(selectedFire.risk_level || "Unassessed");
+  const rColor = RISK_COLORS[riskLevelText.toLowerCase()] || RISK_COLORS.unassessed;
+  const acquisition = observationAcquisitionLabels(selectedFire);
+  const brightness = readTemporalNumber(selectedFire.bright_ti4) ?? readTemporalNumber(selectedFire.brightness);
+  const frp = readTemporalNumber(selectedFire.frp);
 
   return (
     <aside className="inspection-drawer" aria-label="Selected Observation Inspection">
       {/* 1. HEADER */}
       <div className="drawer-header">
         <div className="drawer-header-content">
-          <span className="drawer-kicker">OBSERVATION / EVENT INSPECTION</span>
-          <h2 className="drawer-title">Thermal Observation</h2>
-          <span className="drawer-subbrand">NASA FIRMS · VIIRS NOAA-20</span>
+          <span className="drawer-kicker">{selectedFire.event_id || selectedFire.observation_id || "Thermal observation"}</span>
+          <h2 className="drawer-title">{city || district || state || "Thermal observation"}</h2>
+          <span className="drawer-subbrand">{[selectedFire.instrument || "VIIRS", selectedFire.satellite].filter(Boolean).join(" · ")}</span>
           <div className="drawer-metadata-line">
-            <span>{selectedFire?.acq_date || "N/A"}</span>
+            <span>{acquisition.date}</span>
             <span className="meta-sep">·</span>
-            <span>{formatTime(selectedFire?.acq_time)}</span>
+            <span>{acquisition.time}</span>
             <span className="meta-sep">·</span>
             <span>
               {lat !== null ? lat.toFixed(5) : "—"},{" "}
@@ -281,7 +262,7 @@ export default function IncidentInspectionDrawer({
           className="drawer-close-btn"
           onClick={closeIncident}
           title="Close inspection"
-          aria-label="Close"
+          aria-label="Back to detection list"
         >
           ×
         </button>
@@ -315,11 +296,11 @@ export default function IncidentInspectionDrawer({
             </div>
             <div className="table-row">
               <span className="row-label">Acquisition date</span>
-              <span className="row-value">{selectedFire?.acq_date || "N/A"}</span>
+              <span className="row-value">{acquisition.date}</span>
             </div>
             <div className="table-row">
               <span className="row-label">Acquisition time</span>
-              <span className="row-value">{formatTime(selectedFire?.acq_time)}</span>
+              <span className="row-value">{acquisition.time}</span>
             </div>
             <div className="table-row">
               <span className="row-label">Latitude / Longitude</span>
@@ -331,15 +312,13 @@ export default function IncidentInspectionDrawer({
             <div className="table-row">
               <span className="row-label">Brightness</span>
               <span className="row-value">
-                {selectedFire?.bright_ti4 ?? selectedFire?.brightness ?? "N/A"} K
+                {brightness === null ? "Unavailable" : brightness + " K"}
               </span>
             </div>
             <div className="table-row">
               <span className="row-label">FRP</span>
               <span className="row-value">
-                {selectedFire?.frp !== undefined && selectedFire?.frp !== null
-                  ? `${selectedFire.frp} MW`
-                  : "N/A"}
+                {frp === null ? "Unavailable" : frp + " MW"}
               </span>
             </div>
             <div className="table-row">
@@ -353,8 +332,7 @@ export default function IncidentInspectionDrawer({
             <div className="table-row">
               <span className="row-label">Persistence</span>
               <span className="row-value">
-                {selectedFire?.persistence_days ?? 1} day
-                {selectedFire?.persistence_days === 1 ? "" : "s"}
+                {readTemporalNumber(selectedFire.persistence_days) === null ? "Unavailable" : selectedFire.persistence_days + " days"}
                 {selectedFire?.event_type === "Single Observation Event" ? " (Single Observation Event)" : ""}
               </span>
             </div>
@@ -392,7 +370,7 @@ export default function IncidentInspectionDrawer({
             </div>
             <div className="table-row">
               <span className="row-label">Satellite</span>
-              <span className="row-value">{selectedFire?.satellite || "NOAA-20"}</span>
+              <span className="row-value">{selectedFire?.satellite || "Unavailable"}</span>
             </div>
             <div className="table-row">
               <span className="row-label">Instrument</span>
@@ -441,12 +419,14 @@ export default function IncidentInspectionDrawer({
             {loadingAssets && <span className="section-pill">Querying OSM…</span>}
           </div>
 
+          {assets?.fallback && <p className="drawer-loading-msg">Offline industrial index. Other categories are unavailable.</p>}
+          {assets?.stale && <p className="drawer-loading-msg">Showing cached infrastructure.</p>}
           {loadingAssets ? (
             <div className="drawer-loading-msg">
               <span className="loading-dot" />
               <span>Querying OpenStreetMap infrastructure (5 km radius)…</span>
             </div>
-          ) : assetError ? (
+          ) : assetError || !assets ? (
             <div className="drawer-error-msg">
               <span>⚠ OpenStreetMap Overpass context currently unavailable</span>
             </div>
@@ -513,19 +493,19 @@ export default function IncidentInspectionDrawer({
               <div className="two-column-list">
                 <div className="table-row">
                   <span className="row-label">Hospitals</span>
-                  <span className="row-value">{counts.hospitals ?? 0}</span>
+                  <span className="row-value">{readTemporalNumber(counts.hospitals) ?? "Unavailable"}</span>
                 </div>
                 <div className="table-row">
                   <span className="row-label">Schools</span>
-                  <span className="row-value">{counts.schools ?? 0}</span>
+                  <span className="row-value">{readTemporalNumber(counts.schools) ?? "Unavailable"}</span>
                 </div>
                 <div className="table-row">
                   <span className="row-label">Power</span>
-                  <span className="row-value">{counts.power ?? 0}</span>
+                  <span className="row-value">{readTemporalNumber(counts.power) ?? "Unavailable"}</span>
                 </div>
                 <div className="table-row">
                   <span className="row-label">Industrial</span>
-                  <span className="row-value">{counts.industrial ?? 0}</span>
+                  <span className="row-value">{readTemporalNumber(counts.industrial) ?? "Unavailable"}</span>
                 </div>
                 {counts.buildings !== undefined && (
                   <div className="table-row">
@@ -619,19 +599,13 @@ export default function IncidentInspectionDrawer({
             <div className="modal-body">
               <div className="modal-info-row">
                 <span>Acquisition Timestamp:</span>
-                <strong>{selectedFire?.acq_date} · {formatTime(selectedFire?.acq_time)}</strong>
+                <strong>{acquisition.date} · {acquisition.time}</strong>
               </div>
               <div className="modal-info-row">
-                <span>Active Window:</span>
-                <strong>NASA FIRMS 10-Day NRT (Rolling)</strong>
+                <span>Observation source</span>
+                <strong>{selectedFire.source || "Not reported"}</strong>
               </div>
-              <div className="modal-info-row">
-                <span>Multi-year Archive:</span>
-                <span className="badge-planned">Planned Ingestion</span>
-              </div>
-              <p className="modal-note">
-                Long-term historical baselines (2012–Present archives) are planned for ingestion in a subsequent phase. AGNIVISION does not simulate or invent historical time series.
-              </p>
+              <p className="modal-note">Open Temporal Explorer to inspect the event’s recorded observations.</p>
             </div>
             <div className="modal-actions">
               <button
@@ -675,7 +649,7 @@ export default function IncidentInspectionDrawer({
                 <span>No Persistent Event</span>
               </button>
               <p className="eval-unavailable-hint">
-                This thermal observation has not been associated with a persistent incident cluster. Event evaluation becomes available when this observation is associated with a persistent event.
+                Event Evaluation is available once this observation is linked to a persistent event.
               </p>
             </div>
           )}

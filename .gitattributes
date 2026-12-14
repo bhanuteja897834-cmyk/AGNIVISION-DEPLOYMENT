@@ -1,5 +1,2 @@
 backend/data/models/*.joblib binary
 backend/data/models/Candidate_V3_D_Hierarchical_Bundle.joblib filter=lfs diff=lfs merge=lfs -text
-
-backend/data/models/*.joblib filter=lfs diff=lfs merge=lfs -text
-backend/data/new_dataset/AGNIVISION_final_model.zip filter=lfs diff=lfs merge=lfs -text

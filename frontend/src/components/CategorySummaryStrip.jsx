@@ -2,7 +2,8 @@ import React, { useMemo } from "react";
 
 export default function CategorySummaryStrip({
   fires = [],
-  verifiedEvents = []
+  verifiedEvents = [],
+  verificationAvailable = true
 }) {
   const counts = useMemo(() => {
     let activeFire = 0;
@@ -106,15 +107,14 @@ export default function CategorySummaryStrip({
   return (
     <div className="category-summary-strip">
       <div className="category-strip-header">
-        <span className="strip-title">CATEGORY &amp; DOMAIN BREAKDOWN</span>
-        <span className="strip-sub">Segregated into Current Window Spatial Domains vs Historical Analyst Ground Truth</span>
+        <span className="strip-title">Observation domains &amp; verification categories</span>
       </div>
 
       <div style={{ display: "flex", flexDirection: "column", gap: "12px", marginTop: "12px" }}>
         {/* Current Window Geographic Domain Breakdown */}
         <div>
-          <div style={{ fontSize: "11px", fontWeight: "700", color: "#64748b", textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: "8px" }}>
-            Observation Domain (Current Window — {fires.length} observations)
+          <div className="dashboard-category-label">
+            Observation domains · {fires.length.toLocaleString("en-IN")} detections
           </div>
           <div className="category-strip-grid">
             {counts.filter(i => ["marine", "inland-water", "land"].includes(i.id)).map((item) => (
@@ -123,7 +123,7 @@ export default function CategorySummaryStrip({
                   {item.icon}
                 </span>
                 <div className="chip-info">
-                  <span className="chip-count" style={{ color: item.color }}>
+                  <span className="chip-count">
                     {item.count}
                   </span>
                   <span className="chip-label">{item.label}</span>
@@ -135,9 +135,9 @@ export default function CategorySummaryStrip({
         </div>
 
         {/* Historical Human Ground Truth Breakdown */}
-        <div>
-          <div style={{ fontSize: "11px", fontWeight: "700", color: "#64748b", textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: "8px" }}>
-            Historical Ground Truth (Verified Analyst Records — {verifiedEvents.length} events)
+        {verificationAvailable && <div>
+          <div className="dashboard-category-label">
+            Analyst verification records · {verifiedEvents.length.toLocaleString("en-IN")} events
           </div>
           <div className="category-strip-grid">
             {counts.filter(i => !["marine", "inland-water", "land"].includes(i.id)).map((item) => (
@@ -146,7 +146,7 @@ export default function CategorySummaryStrip({
                   {item.icon}
                 </span>
                 <div className="chip-info">
-                  <span className="chip-count" style={{ color: item.color }}>
+                  <span className="chip-count">
                     {item.count}
                   </span>
                   <span className="chip-label">{item.label}</span>
@@ -155,7 +155,7 @@ export default function CategorySummaryStrip({
               </div>
             ))}
           </div>
-        </div>
+        </div>}
       </div>
     </div>
   );

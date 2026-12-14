@@ -19,13 +19,14 @@ export default function DataSources() {
             <span className="source-type-tag tag-observed">OBSERVED DATA</span>
             <h4>NASA FIRMS</h4>
           </div>
-          <p className="source-name">VIIRS NOAA-20 NRT 375m</p>
+          <p className="source-name">VIIRS 375 m · NOAA-20 and NOAA-21</p>
           <p className="source-detail">
-            Near real-time 375m active thermal anomalies, brightness temperature (4µm & 11µm), Fire Radiative Power (FRP), and sensor detection confidence.
+            The All-India dataset includes Standard Processing (SP) and Near Real-Time (NRT) detections with brightness temperature, fire radiative power (FRP), and sensor confidence.
           </p>
           <div className="source-meta">
             <span>Provider: NASA EOSDIS / LANCE</span>
-            <span>Update: Sliding 10-day NRT</span>
+            <span>VIIRS_NOAA20_SP · VIIRS_NOAA20_NRT</span>
+            <span>VIIRS_NOAA21_SP · VIIRS_NOAA21_NRT</span>
           </div>
         </div>
 

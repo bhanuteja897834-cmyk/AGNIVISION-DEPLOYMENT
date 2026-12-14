@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from "react";
 import TimelinePlaybackControl from "./TimelinePlaybackControl";
 import { fetchFIRMSSyncStatus, triggerFIRMSSync } from "../api/firmsApi.js";
 import { formatDisplayDate } from "../utils/dateUtils.js";
+import { describeMonitoring } from "../utils/dashboardMonitoring.js";
 import { useAuth } from "../auth/AuthProvider.jsx";
 
 /**
@@ -33,127 +34,64 @@ export default function TemporalFirmsControl({
   const [localEnd, setLocalEnd] = useState(endDate);
   const [customFormError, setCustomFormError] = useState(null);
 
-  // Sync status state (Stage 2C -> Phase 4 Near-Real-Time Monitoring)
-  const [syncStatus, setSyncStatus] = useState(null);
+  const [syncState, setSyncState] = useState({ phase: "loading" });
   const [syncingNow, setSyncingNow] = useState(false);
   const [syncFeedback, setSyncFeedback] = useState(null);
+  const lastCompletedAt = useRef(undefined);
+  const statusRequest = useRef(null);
 
-  const lastCompletedAtRef = useRef(null);
-  const isFirstLoadRef = useRef(true);
-
-  const loadSyncStatus = useCallback(async () => {
+  const loadSyncStatus = useCallback(async (refreshOnCompletion = true) => {
+    statusRequest.current?.abort();
+    const controller = new AbortController();
+    statusRequest.current = controller;
     try {
-      const data = await fetchFIRMSSyncStatus();
-      setSyncStatus(data);
-      if (data?.last_sync_completed_at) {
-        if (
-          !isFirstLoadRef.current &&
-          lastCompletedAtRef.current &&
-          data.last_sync_completed_at !== lastCompletedAtRef.current
-        ) {
-          // Automatic frontend refresh on background sync completion (Phase 6)
-          if (data.last_sync_inserted > 0) {
-            setSyncFeedback(`+${data.last_sync_inserted} new`);
-          }
-          if (retry) {
-            retry();
-          }
-        }
-        lastCompletedAtRef.current = data.last_sync_completed_at;
-        isFirstLoadRef.current = false;
+      const data = await fetchFIRMSSyncStatus({ signal: controller.signal });
+      if (controller.signal.aborted) return;
+      if (data?.status !== "success") {
+        setSyncState({ phase: "error" });
+        return;
       }
+      setSyncState({ phase: "done", data });
+      const completedAt = data.last_sync_completed_at || null;
+      if (refreshOnCompletion && completedAt && lastCompletedAt.current !== undefined &&
+          completedAt !== lastCompletedAt.current) {
+        if (data.last_sync_inserted > 0) setSyncFeedback({ text: "+" + data.last_sync_inserted + " new", tone: "success" });
+        retry();
+      }
+      lastCompletedAt.current = completedAt;
     } catch {
-      // Ignore background status errors
+      if (!controller.signal.aborted) setSyncState({ phase: "error" });
     }
   }, [retry]);
 
   useEffect(() => {
     loadSyncStatus();
     const interval = setInterval(loadSyncStatus, 15000);
-    return () => clearInterval(interval);
+    return () => {
+      clearInterval(interval);
+      statusRequest.current?.abort();
+    };
   }, [loadSyncStatus]);
 
+  const monitor = describeMonitoring(syncState, { phase: "error" });
+  const syncBusy = syncingNow || syncState.data?.is_syncing === true || syncState.data?.last_sync_status === "running";
   const handleSyncNow = async () => {
-    if (syncBlock || syncingNow || syncStatus?.is_syncing) return;
+    if (syncBlock || syncBusy) return;
     setSyncingNow(true);
     setSyncFeedback(null);
     try {
-      const res = await triggerFIRMSSync(auth.request, { days: 3 });
-      const inserted = res.inserted;
-      setSyncFeedback(res.status === "partial_error"
-        ? `Sync incomplete. ${inserted} new records.`
-        : inserted > 0 ? `+${inserted} new` : "Up to date");
-      await loadSyncStatus();
-      if (retry) retry();
-    } catch (err) {
-      setSyncFeedback(err.message || "Failed");
+      const result = await triggerFIRMSSync(auth.request, { days: 3 });
+      setSyncFeedback({
+        text: result.status === "partial_error" ? "Partial sync. " + result.inserted + " new records." : result.inserted + " new records.",
+        tone: result.status === "partial_error" ? "warning" : "success"
+      });
+      await loadSyncStatus(false);
+      retry();
+    } catch (error) {
+      setSyncFeedback({ text: error.message || "Sync failed.", tone: "warning" });
     } finally {
       setSyncingNow(false);
     }
-  };
-
-  const formatTimeUTC = (isoStr) => {
-    if (!isoStr) return "Ready";
-    try {
-      const d = new Date(isoStr);
-      if (isNaN(d.getTime())) {
-        return isoStr.slice(11, 16) + " UTC";
-      }
-      const hh = String(d.getUTCHours()).padStart(2, "0");
-      const mm = String(d.getUTCMinutes()).padStart(2, "0");
-      return `${hh}:${mm} UTC`;
-    } catch {
-      return isoStr.slice(11, 16) + " UTC";
-    }
-  };
-
-  const getNextSyncCountdown = () => {
-    if (!syncStatus?.next_sync_at) return "15m cycle";
-    try {
-      const nextTime = new Date(syncStatus.next_sync_at).getTime();
-      const diffMs = nextTime - Date.now();
-      if (diffMs <= 0) return "Due";
-      const diffMin = Math.ceil(diffMs / 60000);
-      return `~${diffMin}m (${formatTimeUTC(syncStatus.next_sync_at)})`;
-    } catch {
-      return formatTimeUTC(syncStatus.next_sync_at);
-    }
-  };
-
-  const getSyncBadge = () => {
-    if (syncStatus?.enabled === false) {
-      return {
-        label: "⚪ FIRMS NRT — DISABLED",
-        color: "#64748b",
-        bg: "rgba(100, 116, 139, 0.12)"
-      };
-    }
-    if (syncingNow || syncStatus?.is_syncing) {
-      return {
-        label: "🟡 FIRMS NRT — UPDATING",
-        color: "#d97706",
-        bg: "rgba(217, 119, 6, 0.14)"
-      };
-    }
-    if (syncStatus?.last_sync_status === "failed") {
-      return {
-        label: "🔴 FIRMS NRT — ERROR",
-        color: "#dc2626",
-        bg: "rgba(220, 38, 38, 0.12)"
-      };
-    }
-    if (syncStatus?.is_stale) {
-      return {
-        label: "🔴 FIRMS NRT — STALE",
-        color: "#dc2626",
-        bg: "rgba(220, 38, 38, 0.12)"
-      };
-    }
-    return {
-      label: "🟢 FIRMS NRT — LIVE",
-      color: "#16a34a",
-      bg: "rgba(34, 197, 94, 0.12)"
-    };
   };
 
   const presets = [
@@ -194,17 +132,7 @@ export default function TemporalFirmsControl({
   return (
     <section className="control-panel temporal-firms-panel" aria-label="FIRMS Temporal Hotspot Controls">
       <div className="panel-heading">
-        <span>OBSERVATION WINDOW</span>
-        <span
-          className="panel-status"
-          style={{
-            background: loading ? "rgba(234, 88, 12, 0.15)" : "rgba(34, 197, 94, 0.15)",
-            color: loading ? "#ea580c" : "#16a34a",
-            fontWeight: 700
-          }}
-        >
-          {loading ? "FETCHING..." : "LIVE"}
-        </span>
+        <span>Observation window</span>
       </div>
 
       {/* QUICK PRESETS */}
@@ -322,72 +250,26 @@ export default function TemporalFirmsControl({
         )}
       </div>
 
-      {/* NASA FIRMS NEAR-REAL-TIME MONITORING (PHASE 4) */}
-      {(() => {
-        const badge = getSyncBadge();
-        return (
-          <div
-            className="firms-sync-bar"
-            aria-label="LIVE FIRMS STATUS"
-            title="NASA FIRMS near-real-time monitoring"
-          >
-            <div className="firms-sync-header">
-              <span className="firms-sync-title" title="Live NASA FIRMS status">
-                LIVE FIRMS STATUS
-              </span>
-              <span
-                className="firms-sync-badge"
-                style={{
-                  color: badge.color,
-                  background: badge.bg,
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "4px"
-                }}
-              >
-                {badge.label}
-              </span>
-            </div>
-            <div className="firms-sync-info-row">
-              <span>
-                Last: <strong>{formatTimeUTC(syncStatus?.last_successful_sync_completed_at || syncStatus?.last_sync_completed_at)}</strong>
-              </span>
-              <span>
-                Next: <strong>{getNextSyncCountdown()}</strong>
-              </span>
-            </div>
-            <div className="firms-sync-action-row">
-              <button
-                type="button"
-                className="firms-sync-now-btn"
-                onClick={handleSyncNow}
-                disabled={Boolean(syncBlock) || syncingNow || syncStatus?.is_syncing}
-                title={syncBlock || "Trigger manual on-demand FIRMS synchronization"}
-                aria-describedby={syncBlock ? "manual-sync-access" : undefined}
-              >
-                {syncingNow ? "Syncing…" : "Sync Now"}
-              </button>
-              {(syncFeedback || (syncStatus?.last_sync_inserted > 0 && `+${syncStatus.last_sync_inserted} new`)) && (
-                <span
-                  className="firms-sync-feedback"
-                  style={{
-                    color: "#16a34a",
-                    background: "rgba(34, 197, 94, 0.12)",
-                    padding: "1px 5px",
-                    borderRadius: "3px"
-                  }}
-                >
-                  {syncFeedback || `+${syncStatus.last_sync_inserted} new`}
-                </span>
-              )}
-              <span style={{ marginLeft: "auto", fontSize: "7.5px", color: "#94a3b8" }}>
-                15m cycle
-              </span>
-            </div>
-            {syncBlock && <p id="manual-sync-access" className="firms-sync-info-row" role="status">{syncBlock}</p>}
-          </div>
-        );
-      })()}
+      <section className="geo-sync-status" aria-label="NASA FIRMS sync status">
+        <div className="geo-sync-heading">
+          <h3>FIRMS sync</h3>
+          <span className="geo-state-pill" data-tone={syncBusy ? "blue" : monitor.tone}>
+            {syncBusy ? "Sync in progress" : monitor.label}
+          </span>
+        </div>
+        <dl>
+          <div><dt>Auto-sync</dt><dd>{monitor.scheduler}</dd></div>
+          <div><dt>Last success</dt><dd>{monitor.lastSuccess}</dd></div>
+          <div><dt>Next sync</dt><dd>{monitor.nextSync}</dd></div>
+          <div><dt>Freshness</dt><dd>{monitor.freshness}</dd></div>
+        </dl>
+        <button type="button" className="geo-action" onClick={handleSyncNow} disabled={Boolean(syncBlock) || syncBusy}
+          aria-describedby={syncBlock ? "manual-sync-access" : undefined}>
+          {syncingNow ? "Syncing…" : "Sync now"}
+        </button>
+        {syncFeedback && <p role="status" data-tone={syncFeedback.tone}>{syncFeedback.text}</p>}
+        {syncBlock && <p id="manual-sync-access" className="geo-note">{syncBlock}</p>}
+      </section>
     </section>
   );
 }

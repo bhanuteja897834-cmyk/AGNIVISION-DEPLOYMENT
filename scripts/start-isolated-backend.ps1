@@ -1,5 +1,6 @@
 param(
     [string]$PythonExecutable = 'python',
+    [string]$SupabaseIssuer = '',
     [switch]$Start
 )
 
@@ -16,7 +17,8 @@ $modules = @(
     'data/firms/ingestion.py', 'data/firms/models.py', 'data/firms/normalizer.py',
     'data/firms/scheduler.py'
 )
-$gis = @('data/india_states.geojson', 'data/regional_lakes.geojson', 'data/india_globe_mask.npz')
+$gis = @(@('data/india_states.geojson', 'data/regional_lakes.geojson', 'data/india_globe_mask.npz') |
+    Where-Object { Test-Path -LiteralPath (Join-Path $backendSource $_) })
 foreach ($directory in $backendSource, (Join-Path $backendSource 'data'), (Join-Path $backendSource 'data/firms')) {
     if ((Get-Item -LiteralPath $directory).Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw 'The backend source and package directories must be regular directories.'
@@ -55,7 +57,7 @@ $child = [Diagnostics.ProcessStartInfo]::new()
 $child.FileName = $python
 $child.WorkingDirectory = $app
 $child.UseShellExecute = $false
-foreach ($name in 'FIRMS_MAP_KEY', 'NASA_FIRMS_MAP_KEY', 'RAILWAY_SERVICE_ID', 'RAILWAY_VOLUME_MOUNT_PATH', 'PYTHONPATH', 'PYTHONHOME') {
+foreach ($name in 'FIRMS_MAP_KEY', 'NASA_FIRMS_MAP_KEY', 'RAILWAY_SERVICE_ID', 'RAILWAY_VOLUME_MOUNT_PATH', 'AGNI_SUPABASE_ISSUER', 'PYTHONPATH', 'PYTHONHOME') {
     [void]$child.Environment.Remove($name)
 }
 $child.Environment['AGNI_DB_PATH'] = Join-Path $data 'agnivision.db'
@@ -63,7 +65,9 @@ $child.Environment['AGNI_PERSISTENT_DATA_DIR'] = $data
 $child.Environment['AGNI_VERIFIED_EVENTS_PATH'] = Join-Path $data 'verified_events.json'
 $child.Environment['AGNI_EVENTS_PATH'] = Join-Path $data 'firms_india_events.json'
 $child.Environment['AGNI_OBSERVATIONS_PATH'] = Join-Path $data 'firms_india_observations.json'
-$child.Environment['AGNI_SUPABASE_ISSUER'] = 'https://lfpcpwazmjotprbtgrsn.supabase.co/auth/v1'
+if ($SupabaseIssuer) {
+    $child.Environment['AGNI_SUPABASE_ISSUER'] = $SupabaseIssuer
+}
 $child.Environment['FIRMS_AUTO_SYNC_ENABLED'] = 'false'
 $child.Environment['WEB_CONCURRENCY'] = '1'
 
@@ -98,7 +102,8 @@ if any(not (runtime / relative).resolve().is_relative_to(runtime) for relative i
     raise SystemExit('A staged file resolves outside the disposable directory.')
 if json.loads(paths['AGNI_VERIFIED_EVENTS_PATH'].read_bytes()) != []:
     raise SystemExit('Expected an empty synthetic verification dataset.')
-if any(Path(entry).resolve().is_relative_to(source.parent) for entry in sys.path if entry):
+if any(Path(entry).resolve().is_relative_to(source) or Path(entry).resolve() == source.parent
+       for entry in sys.path if entry):
     raise SystemExit('The Python environment includes the original repository on its import path.')
 
 def local_module(base, name):
@@ -146,7 +151,7 @@ if ($process.ExitCode -ne 0) {
     throw 'Backend preflight failed. Uvicorn was not started.'
 }
 
-Write-Output 'Configuration: development issuer, synthetic storage, automatic FIRMS sync off, one worker, loopback port 8002.'
+Write-Output 'Configuration: synthetic storage, automatic FIRMS sync off, one worker, loopback port 8002.'
 if ($Start) {
     $child.ArgumentList.Clear()
     foreach ($argument in '-E', '-B', '-m', 'uvicorn', 'main:app', '--host', '127.0.0.1', '--port', '8002', '--workers', '1') {

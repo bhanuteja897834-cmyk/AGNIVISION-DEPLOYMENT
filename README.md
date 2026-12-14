@@ -1,68 +1,107 @@
 # AGNIVISION-GIS: Satellite Thermal Intelligence & Verification Platform
 
-AGNIVISION-GIS is a transparent, multi-source geospatial intelligence platform that ingests NASA FIRMS VIIRS satellite thermal detections, clusters discrete observations into persistent spatiotemporal thermal events, retrieves live atmospheric weather and wind telemetry from Open-Meteo, executes a 25-feature Random Forest thermal event classifier, synthesizes multi-source spatial and historical evidence into an explainable 6-class Event Assessment, and provides an operator-in-the-loop Human Verification station with automated AI snapshot preservation.
+AGNIVISION-GIS is a transparent, multi-source geospatial intelligence platform that ingests NASA FIRMS VIIRS satellite thermal detections, clusters discrete observations into persistent spatiotemporal thermal events, retrieves live atmospheric weather and wind telemetry from Open-Meteo, supports versioned Random Forest thermal-source classifiers with authorized local artifacts, synthesizes multi-source spatial and historical evidence into an explainable 6-class Event Assessment, and provides an operator-in-the-loop Human Verification station with automated AI snapshot preservation.
 
 ---
 
-## 1. Quick Start
+## Local setup
 
-### Standard local backend (FastAPI / Python 3.14, port 8001)
+### Requirements
 
-Run these commands from the repository root. For a disposable Windows backend
-on port 8002, follow the [isolated Windows workflow](supabase/development.md#isolated-windows-startup-and-health-check).
+- **Python 3.12** is the reference runtime. The backend and tests were checked with Python 3.12.10. Install the [runtime requirements](backend/requirements.txt) using the [reference constraints](backend/constraints-local.txt) in a virtual environment.
+- **Node.js 22.12 or newer** with npm is required. Node 24.19.0 was checked against the package lock. Use `npm ci` to install the locked versions.
+- **SQLite** is included with Python. The local public workspace starts without a FIRMS key, Supabase account, seed dataset, or model files. Some views use optional online services for basemap tiles, weather and evidence.
 
-```bash
-# 1. Navigate to backend
-cd backend
+### Start the backend
 
-# 2. Configure environment
-# Create a local backend/.env and configure your NASA FIRMS MAP_KEY.
-
-# 3. Install dependencies
-pip install -r requirements.txt
-
-# 4. Run one FastAPI worker on the local loopback address
-python -m uvicorn main:app --host 127.0.0.1 --port 8001 --workers 1
-```
-
-### Frontend (React 19 / Vite 8)
-
-In a separate terminal, start from the repository root. Set `VITE_API_BASE`
-to `http://127.0.0.1:8001` for the standard backend or
-`http://127.0.0.1:8002` for the isolated Windows backend. The frontend itself
-uses `http://127.0.0.1:5173` in either workflow.
+From the repository root on macOS or Linux:
 
 ```bash
-# 1. Navigate to frontend
-cd frontend
-
-# 2. Install dependencies (if not already installed)
-npm install
-
-# 3. Start Vite against the standard local backend
-VITE_API_BASE=http://127.0.0.1:8001 npm run dev -- --host 127.0.0.1 --strictPort
-
-# 4. Production build
-npm run build
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r backend/requirements.txt -c backend/constraints-local.txt
+mkdir -p "$HOME/agnivision-local"
+export AGNI_PERSISTENT_DATA_DIR="$HOME/agnivision-local"
+export AGNI_DB_PATH="$AGNI_PERSISTENT_DATA_DIR/agnivision.db"
+export AGNI_VERIFIED_EVENTS_PATH="$AGNI_PERSISTENT_DATA_DIR/verified_events.json"
+export FIRMS_AUTO_SYNC_ENABLED=false
+export WEB_CONCURRENCY=1
+.venv/bin/python -m uvicorn backend.main:app --host 127.0.0.1 --port 8001 --workers 1
 ```
 
-In PowerShell, start Vite from `frontend/` with these commands.
+From the repository root in PowerShell:
 
 ```powershell
-$env:VITE_API_BASE = 'http://127.0.0.1:8001'
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r backend/requirements.txt -c backend/constraints-local.txt
+$data = Join-Path $HOME 'agnivision-local'
+New-Item -ItemType Directory -Force -Path $data | Out-Null
+$env:AGNI_PERSISTENT_DATA_DIR = $data
+$env:AGNI_DB_PATH = Join-Path $data 'agnivision.db'
+$env:AGNI_VERIFIED_EVENTS_PATH = Join-Path $data 'verified_events.json'
+$env:FIRMS_AUTO_SYNC_ENABLED = 'false'
+$env:WEB_CONCURRENCY = '1'
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8001 --workers 1
+```
+
+Open `http://127.0.0.1:8001/health` to check process liveness. FastAPI creates and indexes the SQLite database on first launch and seeds it if it finds an applicable FIRMS observation cache. An empty database is valid. Use a new data directory for a first run. Verification records are independent of SQLite. A new local installation can leave the verification file absent until the first authorized save, or initialize it with an empty JSON array (`[]`) if it does not already exist.
+
+For an isolated Windows run, [stage a disposable backend on port 8002](supabase/development.md#isolated-windows-startup-and-health-check). Use one worker per data directory because the verification lock is process-local.
+
+### Start the frontend
+
+In a second terminal, from the repository root:
+
+```bash
+cd frontend
+npm ci
+cp .env.example .env.local    # PowerShell: Copy-Item .env.example .env.local
 npm run dev -- --host 127.0.0.1 --strictPort
 ```
 
-For the isolated workflow, set `VITE_API_BASE` to `http://127.0.0.1:8002`.
-Restart Vite if you switch backends.
+Create `.env.local` only on a fresh checkout. Open `http://127.0.0.1:5173`. The example uses `VITE_API_BASE=http://127.0.0.1:8001`. Use `http://127.0.0.1:8002` for the isolated backend and restart Vite. Run `npm run build` in `frontend/` to produce a local static build. Vite embeds `VITE_*` settings at build time.
 
-### Backend test discovery
+### Environment variables
 
-From the repository root, run `python -m pytest` to discover the current backend
-suite, or add `--collect-only` to list it without running tests. Pytest excludes
-archived experiments under `backend/data` and scripts under `scratch`.
-With the standard library runner, use
-`python -m unittest discover -s backend -p "test_*.py"`.
+Set the backend values in the shell as above. Variables read during FastAPI startup can also be set in an ignored `backend/.env` created from [the backend example](backend/.env.example).
+
+| Variable | Local behavior |
+| --- | --- |
+| `AGNI_PERSISTENT_DATA_DIR` | Directory for the FIRMS event and observation caches. Choose a path outside the checkout. |
+| `AGNI_DB_PATH` | Absolute path for SQLite. Its database and sidecars belong outside the checkout. |
+| `AGNI_VERIFIED_EVENTS_PATH` | Absolute path for the private verification JSON. Its parent must exist. |
+| `AGNI_EVENTS_PATH`, `AGNI_OBSERVATIONS_PATH` | Optional absolute JSON overrides. They take precedence over the persistent directory. |
+| `FIRMS_MAP_KEY` or `NASA_FIRMS_MAP_KEY` | Optional backend-only key. Setting a key can trigger archive retrieval on startup even when scheduled FIRMS sync is disabled. |
+| `FIRMS_AUTO_SYNC_ENABLED` | Set to `false` for local review without scheduled ingestion. |
+| `WEB_CONCURRENCY` | Set to `1` and use `--workers 1`. |
+| `AGNIVISION_DEFAULT_MODEL_VERSION` | Optional default for requests without a version. Set it before starting Python because the model loads at import. The default is `v3_28feature_6class`. |
+| `AGNI_SUPABASE_ISSUER` | Optional HTTPS issuer ending in `/auth/v1` from the same project as the frontend. Leave blank for public browsing. |
+| `VITE_API_BASE` | The local FastAPI origin used by the browser. |
+| `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY` | Optional matching Supabase URL and public key. A legacy public `VITE_SUPABASE_ANON_KEY` is supported. Keep private keys outside Vite settings. |
+
+### Authorized local data and models
+
+Keep master copies in private storage. After the owner grants permission for local use, verify each artifact against a trusted manifest and put it at the ignored path below before starting Python. Joblib and pickle artifacts can execute code during deserialization. Use only trusted, compatible files.
+
+| Local asset | Path relative to the repository |
+| --- | --- |
+| V2 four-class model | `backend/data/models/Candidate_B_28Features_BalancedSubsample.joblib` |
+| Flat V3 six-class model | `backend/data/models/Candidate_V3_6Classes_28Features.joblib` |
+| Context registry for V2 and V3 event and observation prediction | `backend/data/ml_context_registry.joblib` |
+| Optional V1 legacy model | `backend/data/new_dataset/AGNIVISION_final_model.zip` |
+
+Test approved estimators with their matching registry and documented dependency versions. A conforming raw vector only tests the estimator, since it bypasses registry-based feature extraction. An explicit V2 or V3 request uses that exact estimator. With missing or incompatible files, the API returns HTTP 200 with `status: unavailable` and no prediction. Requests without a version can use a legacy fallback and report which model served the result. `/ml/metadata?version=v2` and `?version=v3` distinguish an estimator load from the availability of observation dependencies. `/health` reports process liveness.
+
+FIRMS snapshots, historical caches, local GIS layers and branding are subject to release approval. Without observations, catalogs can be empty. An unconfirmed historical archive is reported as unavailable. The Dashboard and Geo Map work without the optional `frontend/src/assets/indiaOverview.json` boundary layer. If tiles are unavailable too, maps can still display available observation markers.
+
+### Run the local checks
+
+In the project virtual environment, install pytest with `python -m pip install -c backend/constraints-local.txt pytest`. From the repository root, with no local model artifacts or credentials present, run:
+
+```text
+python -m pytest -q backend/test_exact_model_version.py backend/test_historical_baseline.py backend/test_historical_baseline_mode.py
+```
+
+Other backend regression groups can require seed data or approved real model artifacts. From `frontend/`, run the complete JavaScript suite with `node --test --test-isolation=none "test/*.test.js"` and build with `npm run build`.
 
 ---
 
@@ -77,7 +116,7 @@ Geographic Validation (36 States & Inland Water Masks)
                  ↓
 Open-Meteo Live Atmospheric Weather & Wind Telemetry
                  ↓
-25-Feature Random Forest Classifier (AGRICULTURAL_BURNING / INDUSTRIAL_HEAT / WILDLAND_FIRE)
+Versioned Random Forest Classification (when an authorized model is available)
                  ↓
 Historical Archival Baseline (India-Wide 0.1° Spatial Grid)
                  ↓
@@ -96,11 +135,11 @@ Interactive Command-Center Workspace (Dark Tactical & Global Light Themes)
 
 - **FIRMS Observation:** A single satellite sensor pixel detection (375m VIIRS resolution, Brightness Temperature $T_4$, Fire Radiative Power in MW, acquisition date/time UTC).
 - **Persistent Thermal Event:** A coherent spatiotemporal cluster of proximate satellite detections across revisit passes (e.g. `EVT-000029` with 133 detections across 5 calendar days).
-- **Active ML Model:** Pre-trained 400-estimator Random Forest model packaged in `backend/data/new_dataset/AGNIVISION_final_model.zip`, inferring 3 core thermal source classes:
+- **Legacy V1 model:** Optional 400-estimator Random Forest loaded from `backend/data/new_dataset/AGNIVISION_final_model.zip`, inferring 3 core thermal source classes:
   - `AGRICULTURAL_BURNING`
   - `INDUSTRIAL_HEAT`
   - `WILDLAND_FIRE`
-- **The 25 ML Features (In Strict Order):**
+- **V1 feature order:** V2 and flat V3 append three context distances to these 25 inputs.
   1. `brightness` (VIIRS Band I-4 brightness temp in Kelvin)
   2. `bright_t31` (VIIRS Band I-5/M-15 brightness temp in Kelvin)
   3. `frp` (Fire Radiative Power in MW)
@@ -126,7 +165,7 @@ Interactive Command-Center Workspace (Dark Tactical & Global Light Themes)
   23. `month_cos` (Seasonal cycle harmonic cosine component)
   24. `is_day` (Binary solar illumination flag: 1 = Day, 0 = Night)
   25. `sensor_source_encoded` (Platform encoding: 0 = NOAA-20, 1 = S-NPP, 2 = Other)
-- **Multi-Source Event Assessment:** Multi-criteria evidence fusion combining the 3-class ML prediction with persistence duration, observation count, FRP magnitude, historical baseline anomaly, OSM infrastructure context, and geographic boundaries to produce 6 operational categories:
+- **Multi-Source Event Assessment:** Multi-criteria evidence fusion combining available ML evidence with persistence duration, observation count, FRP magnitude, historical baseline anomaly, OSM infrastructure context, and geographic boundaries to produce 6 operational categories:
   1. `FOREST_FIRE`
   2. `AGRICULTURAL_FIRE`
   3. `GAS_FLARE`
@@ -134,7 +173,7 @@ Interactive Command-Center Workspace (Dark Tactical & Global Light Themes)
   5. `OTHER_THERMAL_EVENT`
   6. `UNKNOWN`
 - **Human Verification:** Independent analyst ground-truth review station (`verified_events.json`). Human verification records do NOT alter raw FIRMS observations or automated classification rules.
-- **AI Snapshot Preservation:** Every analyst verification automatically captures the complete AI state (ML prediction, 3-class probabilities, 25 feature inputs, operational assessment, and multi-source evidence signals) for future model evaluation without data fabrication.
+- **AI Snapshot Preservation:** Verification records preserve the available prediction, probabilities, feature inputs, assessment, and evidence signals. Coverage depends on the information available at review time.
 
 ---
 
@@ -151,6 +190,20 @@ Interactive Command-Center Workspace (Dark Tactical & Global Light Themes)
 Analyst notes, saved AI snapshots, feature vectors, and dataset completeness counts require
 `verification:read`. Verification responses that can contain full records use
 `Cache-Control: private, no-store`.
+
+Verification decisions and revisions are keyed by `dataset` and `event_id`. Send
+`mode=india` or `mode=eastern_india` on the public list and per-event reads, and
+the matching `mode` in the write body. An omitted mode uses All-India. The
+protected dataset endpoint accepts the same filter. Without a filter it retains
+the full inventory, including legacy records whose dataset has yet to be confirmed.
+
+Legacy records without a recognized `dataset` stay intact in the protected
+inventory. They can be assigned only through an owner-reviewed migration. Before
+changing stored records, back up the verification store with the writer stopped,
+confirm each record's dataset from authoritative event and acquisition history,
+and resolve any duplicate dataset/event pair. Keep unresolved records as-is and
+preserve notes, snapshots, and existing revision identifiers. Verify the scoped
+reads against a disposable copy before replacing any runtime file.
 
 ### Supabase access token permissions
 
@@ -289,103 +342,23 @@ checks above.
 
 | Endpoint | Method | Description |
 | :--- | :--- | :--- |
-| `/fires` | GET | Active FIRMS satellite thermal observations with risk scores |
+| `/fires` | GET | FIRMS satellite thermal observations with risk scores when available |
 | `/events` | GET | Spatiotemporally clustered persistent thermal events (Eastern India or all-India) |
 | `/events/{id}` | GET | Full event metadata enriched with ML prediction & Event Assessment |
 | `/events/{id}/history` | GET | Chronological pass-by-pass observation history |
 | `/events/{id}/assessment` | GET | Multi-source explainable 6-class Event Assessment |
-| `/ml/predict` | GET | Random Forest 25-feature ML inference for an event |
-| `/ml/metadata` | GET | Active model specification, 400 estimators, and 25-feature schema |
-| `/historical-baseline/summary` | GET | 30-day statistical baseline parameters |
-| `/verify-event` | POST | Operator verification capturing complete live AI snapshot |
-| `/verified-events` | GET | List of human-verified events with audit metadata and AI snapshots |
+| `/ml/predict` | GET | Versioned classification for an event or observation |
+| `/ml/metadata` | GET | Estimator metadata and observation-dependency status |
+| `/historical-baseline/summary` | GET | Historical statistics or a reason the archive is unavailable |
+| `/verify-event` | POST | Protected analyst decision with the available assessment and prediction evidence |
+| `/verified-events` | GET | Public verification summaries. Full records require the protected dataset route. |
 | `/assets` | GET | OpenStreetMap Overpass nearby infrastructure counts within radius |
 
 ---
 
-### Backend deployment and persistent storage
+### Local storage maintenance
 
-Mount one Railway volume at `/app/persistent_data` before enabling writes. Set
-these Railway runtime variables for each backend environment.
-
-| Variable | Value |
-| --- | --- |
-| `AGNI_DB_PATH` | `/app/persistent_data/agnivision.db` |
-| `AGNI_PERSISTENT_DATA_DIR` | `/app/persistent_data` |
-| `AGNI_VERIFIED_EVENTS_PATH` | `/app/persistent_data/verified_events.json` |
-| `WEB_CONCURRENCY` | `1` |
-
-The first path selects SQLite. The directory sets the default location of the
-FIRMS event and observation JSON files. Existing `AGNI_EVENTS_PATH` and
-`AGNI_OBSERVATIONS_PATH` overrides take precedence, so either leave them unset
-or point them into the mounted volume as well. Verification has its own
-independent file path. Railway must provide `RAILWAY_VOLUME_MOUNT_PATH` for the
-attached volume, and the backend checks that the verification path resolves
-inside it. Mount the data volume at the data directory to keep the application
-files under `/app/backend` visible.
-
-Use exactly **one replica and one backend worker**, with no overlap between old
-and new writers during deployment or rollback. Use the Dockerfile start command
-or an equivalent Uvicorn command with `--workers 1`. The application rejects an
-explicit `WEB_CONCURRENCY` value other than `1` before opening SQLite. Its JSON
-lock is process-local. An independently launched worker or replica is outside
-that lock, and the app cannot count other replicas or override a custom launch
-command. The checked-in Compose service uses the same one-worker image and has
-no volume by default. For durable Compose use, provision a volume and set the
-same paths explicitly in your runtime configuration before starting it.
-
-For local runs, an unset or empty `AGNI_VERIFIED_EVENTS_PATH` keeps the existing
-`backend/verified_events.json` location. A nonempty override must be an absolute
-path with an existing parent directory. Startup selects the file after loading
-the environment. Local first runs may start with no file and create it on the
-first save. Railway requires an explicitly provisioned, valid JSON file on its
-mounted volume. Missing, malformed, or unreadable data disables verification
-reads and authorized writes with `503 verification_store_unavailable`. Public
-browsing routes outside verification remain available. Startup leaves existing
-bytes untouched, and saves still validate the target before atomic replacement.
-
-The root `.dockerignore` excludes `backend/verified_events.json` from the Docker
-build context. This exclusion does not remove the private file from Git or its
-history. The synthetic Docker context check is in
-`scripts/test-docker-context.ps1` and requires an approved local Docker engine.
-
-### Backup, migration, and recovery
-
-1. Create or attach the Railway volume and configure the paths above. Schedule
-   a maintenance window, keep writes closed, and drain the single backend
-   process and scheduled sync before working with the files. Record the source
-   and target paths and application revision.
-2. Preserve and back up existing verification JSON and the active FIRMS event
-   and observation datasets. Validate the copies privately and record checksums.
-   Keep verification backups out of Git, build contexts, and public storage.
-   Preserve any damaged original separately. For SQLite, use the Online Backup
-   API or the `sqlite3` shell's `.backup` command to a fresh file and check it with
-   `PRAGMA integrity_check;`. Copying a live WAL-mode main file alone can omit
-   committed records.
-3. For an existing installation, restore the verified historical dataset to
-   `AGNI_VERIFIED_EVENTS_PATH` while the backend is stopped. Preserve existing
-   destination data before replacing it. If restoring SQLite too, keep old WAL
-   and SHM sidecars separate from the restored snapshot and use the captured
-   FIRMS datasets from the same maintenance window.
-4. For a brand-new installation, explicitly create the verification file at
-   that path with valid JSON containing `[]`. A missing file on an existing
-   installation is a recovery incident.
-5. Confirm the provisioned file is readable by the backend user and passes
-   verification JSON validation. If restoring, confirm it matches the verified
-   backup before proceeding.
-6. Restart the single backend process to load the provisioned file.
-7. Confirm a verification read succeeds without recording private response
-   contents. A green `/health` probe alone does not verify storage availability.
-8. Confirm the expected historical record IDs, revisions, and notes are intact
-   through an authorized read before reopening writes.
-
-`/health` remains a process-liveness probe. It can be green when verification
-storage is unavailable. Until there is a separate readiness signal, include a
-status-only verification probe in deployment validation and discard the response
-body. Consider a dedicated probe if automation needs to monitor this separately.
-Its contract should expose a generic status and 200/503 only. Keep record data,
-counts, paths, and exception details out of the response, and keep verification
-readiness separate from public dashboard liveness.
+Keep SQLite, FIRMS caches, and verification records outside the repository. Stop the single backend writer before replacing or migrating JSON. Use SQLite's backup API or the shell's `.backup` command for a consistent database copy, then verify it with `PRAGMA integrity_check;`. Copying only the main file of a live WAL-mode database can omit recent writes. Back up and validate verification JSON privately before restoring it to another workspace. Investigate missing or malformed records on an existing installation before resuming writes.
 
 ## 6. System Limitations & Boundaries
 
@@ -393,3 +366,12 @@ readiness separate from public dashboard liveness.
 - **Thermal Radiance vs Optical Photography:** Satellite VIIRS 375m pixels detect integrated mid-infrared radiance flux rather than optical fire photography.
 - **Taxonomic Independence:** Human verification ground truth and automated ML classes operate on separate schemas and are never forced or auto-converted.
 - **Infrastructure Proximity:** Proximity to mapped OSM industrial POIs provides spatial context; it does not constitute physical proof of smoke emission.
+
+## GitHub publication checklist
+
+- [ ] Select a source license and confirm the owner can publish the selected source and documentation.
+- [ ] Use an explicit reviewed file list from the history-free candidate. Keep the original Git history out of publication. Ignore rules protect normally untracked files and do not sanitize existing history or raw directory copies.
+- [ ] Review the export for private verification records, SQLite files and sidecars, backups, real environment files, credentials, caches and build output. The two `.env.example` templates may be included.
+- [ ] Keep held weights, archives, sidecars, registries, demo datasets, GIS and branding assets out. Include an asset only when the owner has evidence of permission for the exact released material, with the required terms and attribution. Confirm destination LFS storage and payload delivery if an approved large file will be published.
+- [ ] Install from the Python constraints and npm lock in a clean workspace. Verify SQLite initialization, process liveness, unavailable inference and historical states, the focused backend suite, the frontend suite and the production build.
+- [ ] Record optional real-model checks separately. Use approved files and a matching context registry. Complete any required desktop and mobile checks using an approved local preview.

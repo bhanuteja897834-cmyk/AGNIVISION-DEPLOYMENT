@@ -2,7 +2,9 @@ import React, {
   Component,
   Suspense,
   lazy,
+  useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState
@@ -10,13 +12,22 @@ import React, {
 
 import "leaflet/dist/leaflet.css";
 import "./App.css";
+import "./components/Dashboard.css";
 
 import Navbar from "./components/Navbar";
-import Dashboard from "./components/Dashboard";
+import DashboardNavigation from "./components/DashboardNavigation.jsx";
 import { calculateDateRange } from "./utils/dateUtils.js";
+import { mapCoordinates, parseMapCoordinates } from "./utils/geoMapView.js";
+import { createViewHistory } from "./utils/viewNavigation.js";
+import { normalizeTemporalEventId } from "./api/temporalExplorer.js";
+import { useTemporalHistory } from "./hooks/useTemporalExplorerData.js";
+import { useObservationFeed } from "./hooks/useObservationFeed.js";
+import { readTemporalNumber } from "./utils/temporalExplorerView.js";
+import { normalizeObservationTimeline } from "./utils/temporalExplorer.js";
 import { useAuth } from "./auth/AuthProvider.jsx";
 import { submitVerification, VerificationConflict } from "./api/protectedApi.js";
 
+const Dashboard = lazy(() => import("./components/Dashboard.jsx"));
 const GeoMap = lazy(() => import("./components/GeoMap.jsx"));
 const VerificationView = lazy(() => import("./components/VerificationView.jsx"));
 const TemporalExplorer = lazy(() => import("./components/TemporalExplorer.jsx"));
@@ -90,41 +101,11 @@ class ErrorBoundary extends Component {
 ========================================================= */
 
 const API_BASE = import.meta.env.VITE_API_BASE || "";
+const emptyVerifiedEvents = [];
 
-
-const EMPTY_COUNTS = {
-  hospitals: 0,
-  schools: 0,
-  buildings: 0,
-  roads: 0,
-  power: 0,
-  industrial: 0
-};
 
 function num(value, fallback = 0) {
-  const n = Number(value);
-  return Number.isFinite(n) ? n : fallback;
-}
-
-function confidenceLabel(value) {
-  const v = String(value ?? "").trim().toLowerCase();
-  if (v === "l" || v === "low") return "Low";
-  if (v === "n" || v === "nominal") return "Nominal";
-  if (v === "h" || v === "high") return "High";
-  return "Unknown";
-}
-
-function riskColor(level) {
-  switch (String(level || "").toLowerCase()) {
-    case "critical":
-      return "#dc2626";
-    case "high":
-      return "#ea580c";
-    case "moderate":
-      return "#d97706";
-    default:
-      return "#16a34a";
-  }
+  return readTemporalNumber(value) ?? fallback;
 }
 
 function riskClass(level) {
@@ -135,18 +116,11 @@ function riskClass(level) {
       return "high";
     case "moderate":
       return "moderate";
-    default:
+    case "low":
       return "low";
+    default:
+      return "unassessed";
   }
-}
-
-function formatTime(value) {
-  if (value === null || value === undefined || value === "") return "N/A";
-  const s = String(value).trim().padStart(4, "0");
-  if (/^\d{4}$/.test(s)) {
-    return `${s.slice(0, 2)}:${s.slice(2, 4)} UTC`;
-  }
-  return String(value);
 }
 
 function assetLabel(type) {
@@ -207,31 +181,6 @@ function haversineMeters(lat1, lon1, lat2, lon2) {
   return 2 * R * Math.asin(Math.sqrt(a));
 }
 
-function classifyRisk(h) {
-  const brightness = Number(h?.bright_ti4 || 0);
-  const frp = Number(h?.frp || 0);
-  const conf = String(h?.confidence || '').toLowerCase();
-
-  let score = 0;
-  if (brightness > 360) score += 40;
-  else if (brightness > 340) score += 30;
-  else if (brightness > 320) score += 20;
-  else score += 10;
-
-  if (frp > 50) score += 30;
-  else if (frp > 20) score += 20;
-  else if (frp > 5) score += 10;
-
-  if (conf === 'h' || conf === 'high') score += 20;
-  else if (conf === 'n' || conf === 'nominal') score += 10;
-
-  if (score >= 70) return 'Critical';
-  if (score >= 50) return 'High';
-  if (score >= 30) return 'Moderate';
-  return 'Low';
-}
-
-
 /* =========================================================
    MAIN APP CONTROLLER
 ========================================================= */
@@ -251,84 +200,77 @@ function AppMain() {
   useEffect(() => {
     try {
       localStorage.setItem("agnivision_theme", theme);
-      document.documentElement.setAttribute("data-theme", theme);
     } catch {
       // Ignore
     }
   }, [theme]);
 
-  const [activeTab, setActiveTab] = useState("dashboard");
-  const [dateRange, setDateRange] = useState(() => calculateDateRange("10D"));
+  const [viewHistory] = useState(() => createViewHistory(window));
+  const [route, setRoute] = useState(viewHistory.read);
+  const { tab: activeTab, eventId: temporalEventId, dataMode } = route;
+  const updateRoute = useCallback((next) => {
+    setRoute((current) => current.tab === next.tab && current.eventId === next.eventId &&
+      current.dataMode === next.dataMode && current.inspection === next.inspection ? current : next);
+  }, []);
+  const navigate = useCallback((tab, eventId, inspection) => {
+    updateRoute(viewHistory.navigate(tab, eventId, inspection));
+  }, [updateRoute, viewHistory]);
 
-  const [fires, setFires] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [pageError, setPageError] = useState(null);
-  const [isOnline, setIsOnline] = useState(true);
-
-  const [temporalEventId, setTemporalEventId] = useState(() => {
+  useEffect(() => {
+    const restore = () => updateRoute(viewHistory.read());
+    window.addEventListener("popstate", restore);
+    return () => window.removeEventListener("popstate", restore);
+  }, [updateRoute, viewHistory]);
+  const [mapTarget, setMapTarget] = useState(null);
+  const consumeMapTarget = useCallback((target) => {
+    setMapTarget((current) => current === target ? null : current);
+  }, []);
+  const [dashboardTheme, setDashboardTheme] = useState(() => {
     try {
-      const sp = new URLSearchParams(window.location.search);
-      const urlId = sp.get("event_id") || sp.get("eventId");
-      if (urlId) return urlId.toUpperCase();
+      return localStorage.getItem("agnivision_dashboard_theme") === "light" ? "light" : "dark";
     } catch {
-      // Ignore
+      return "dark";
     }
-    return null;
   });
-
+  const [mapTheme, setMapTheme] = useState(() => {
+    try {
+      return localStorage.getItem("agnivision_map_theme") === "light" ? "light" : "dark";
+    } catch {
+      return "dark";
+    }
+  });
+  const activeTheme = activeTab === "dashboard" ? dashboardTheme : activeTab === "map" ? mapTheme : theme;
   useEffect(() => {
-    const parseUrlParams = () => {
-      try {
-        const sp = new URLSearchParams(window.location.search);
-        const urlId = sp.get("event_id") || sp.get("eventId");
-        let tab = sp.get("tab");
-        const path = window.location.pathname.toLowerCase();
-
-        if (!tab) {
-          if (path.includes("verification")) tab = "verification";
-          else if (path.includes("map")) tab = "map";
-          else if (path.includes("temporal") || path.includes("history")) tab = "temporal";
-          else if (path.includes("evaluation")) tab = "evaluation";
-          else if (path.includes("dashboard")) tab = "dashboard";
-        }
-
-        if (urlId) {
-          setTemporalEventId(urlId.toUpperCase());
-        }
-        if (tab) {
-          setActiveTab(tab === "history" ? "temporal" : tab);
-        }
-      } catch {
-        // Ignore
-      }
-    };
-    parseUrlParams();
-    window.addEventListener("popstate", parseUrlParams);
-    return () => window.removeEventListener("popstate", parseUrlParams);
-  }, []);
-
+    document.documentElement.setAttribute("data-theme", activeTheme);
+  }, [activeTheme]);
   useEffect(() => {
-    const handleNav = (e) => {
-      if (e?.detail) setActiveTab(e.detail);
-    };
-    const handleNavEvent = (e) => {
-      if (e?.detail?.eventId) {
-        setTemporalEventId(e.detail.eventId);
-        setActiveTab("temporal");
-      }
-    };
-    window.addEventListener("agnivision-navigate-tab", handleNav);
-    window.addEventListener("agnivision-inspect-event", handleNavEvent);
-    return () => {
-      window.removeEventListener("agnivision-navigate-tab", handleNav);
-      window.removeEventListener("agnivision-inspect-event", handleNavEvent);
-    };
-  }, []);
+    try {
+      localStorage.setItem("agnivision_dashboard_theme", dashboardTheme);
+    } catch {
+      // The current appearance still works when preferences cannot be persisted.
+    }
+  }, [dashboardTheme]);
+  useEffect(() => {
+    try {
+      localStorage.setItem("agnivision_map_theme", mapTheme);
+    } catch {
+      // The map can retain its appearance for this visit.
+    }
+  }, [mapTheme]);
+  const [dateRange, setDateRange] = useState(() => calculateDateRange("10D"));
+  const { fires, total: observationTotal, loading, error: pageError, online: isOnline, retry: retryObservations } =
+    useObservationFeed(API_BASE, dataMode, dateRange);
 
-  const [verifiedEvents, setVerifiedEvents] = useState([]);
-  const [loadingVerified, setLoadingVerified] = useState(false);
+  const verificationScope = useMemo(() => ({ dataMode }), [dataMode]);
+  const [verificationResult, setVerificationResult] = useState(null);
+  const [verificationRefresh, setVerificationRefresh] = useState(0);
+  const loadVerifiedEvents = useCallback(() => setVerificationRefresh((count) => count + 1), []);
+  const currentVerification = verificationResult?.scope === verificationScope ? verificationResult : null;
+  const verifiedEvents = currentVerification?.events ?? emptyVerifiedEvents;
+  const loadingVerified = !currentVerification || currentVerification.loading;
+  const verificationUnavailable = Boolean(currentVerification?.unavailable);
 
-  const [selectedFire, setSelectedFire] = useState(null);
+  const [incident, setIncident] = useState({ route: null, fire: null, pinned: false });
 
   const [assets, setAssets] = useState(null);
   const [loadingAssets, setLoadingAssets] = useState(false);
@@ -351,7 +293,8 @@ function AppMain() {
     low: true,
     moderate: true,
     high: true,
-    critical: true
+    critical: true,
+    unassessed: true
   });
 
   const [verification, setVerification] = useState("ALL");
@@ -361,205 +304,87 @@ function AppMain() {
 
   const [searchText, setSearchText] = useState("");
   const [searchNoMatch, setSearchNoMatch] = useState(false);
-  const [dataMode, setDataMode] = useState("india");
+  const [dismissedMapLink, setDismissedMapLink] = useState(null);
+  const savedInspection = route.inspection?.mode === dataMode ? route.inspection : null;
+  const openingMapLink = activeTab === "map" && !savedInspection && dismissedMapLink !== route;
+  const mapHistory = useTemporalHistory(dataMode, openingMapLink ? temporalEventId : "");
+  const resolvedInspection = useMemo(() => {
+    if (mapHistory.status !== "ready") return null;
+    const row = normalizeObservationTimeline(mapHistory.data.observations).rows.find(({ observation }) =>
+      mapCoordinates(observation.latitude, observation.longitude));
+    const observation = row?.observation;
+    if (!observation) return null;
+    const id = mapHistory.data.event_id;
+    return { mode: dataMode, observation: observation.event_id === id ? observation : { ...observation, event_id: id } };
+  }, [dataMode, mapHistory.status, mapHistory.data]);
+  const linkedInspection = savedInspection ?? resolvedInspection;
+  const evaluationEventId = temporalEventId || (dataMode === "india" ? "EVT-000111" : "EVT-000029");
+  const pendingMapInspection = activeTab === "map" && incident.route !== route;
+  const selectedFire = pendingMapInspection ? linkedInspection?.observation ?? null : incident.fire;
+  const pinnedInspection = pendingMapInspection ? Boolean(linkedInspection) : incident.pinned;
+  const reviewSubject = auth.state?.access?.subject;
+  const visibleMapReview = useRef(null);
+  useLayoutEffect(() => {
+    visibleMapReview.current = activeTab === "map" && selectedFire ? { selectedFire, dataMode, reviewSubject } : null;
+    return () => { visibleMapReview.current = null; };
+  }, [activeTab, selectedFire, dataMode, reviewSubject]);
 
   const assetCache = useRef(new Map());
-  const firesCache = useRef(new Map());
   const assetControllerRef = useRef(null);
-
-
-  /* -------------------------------------------------------
-     LOAD FIRMS (INDIA-WIDE NATIONAL COVERAGE / DEMO BACKUP)
-  ------------------------------------------------------- */
-
-  useEffect(() => {
-    let cancelled = false;
-
-    async function loadFires() {
-      const modeParam = dataMode === 'eastern_india' ? 'eastern_india' : 'india';
-
-      // Eastern India demo mode uses legacy /fires endpoint
-      if (modeParam === 'eastern_india') {
-        if (firesCache.current.has('eastern_india')) {
-          setFires(firesCache.current.get('eastern_india'));
-          setIsOnline(true);
-          setLoading(false);
-          return;
-        }
-        try {
-          setLoading(true);
-          setPageError(null);
-          const controller = new AbortController();
-          const timeout = setTimeout(() => controller.abort(), 70000);
-          const response = await fetch(`${API_BASE}/fires?mode=eastern_india`, { signal: controller.signal });
-          clearTimeout(timeout);
-          if (!response.ok) throw new Error(`Backend returned ${response.status}`);
-          const data = await response.json();
-          const list = Array.isArray(data?.fires) ? data.fires : [];
-          if (cancelled) return;
-          firesCache.current.set('eastern_india', list);
-          setFires(list);
-          setIsOnline(true);
-        } catch (error) {
-          if (cancelled) return;
-          console.error('FIRMS error:', error);
-          setIsOnline(false);
-          setPageError(error?.name === 'AbortError' ? 'FIRMS request timed out.' : error.message || 'Could not load FIRMS data');
-        } finally {
-          if (!cancelled) setLoading(false);
-        }
-        return;
-      }
-
-      // India mode: fetch from real authoritative SQLite via /api/v1/hotspots
-      const cacheKey = `india_${dateRange?.startDate}_${dateRange?.endDate}`;
-      if (firesCache.current.has(cacheKey)) {
-        setFires(firesCache.current.get(cacheKey));
-        setIsOnline(true);
-        setLoading(false);
-        return;
-      }
-
-      // Guard: do not attempt fetch if startDate > endDate
-      if (dateRange?.startDate && dateRange?.endDate && dateRange.startDate > dateRange.endDate) {
-        setLoading(false);
-        return;
-      }
-
-      try {
-        setLoading(true);
-        setPageError(null);
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 70000);
-        const url = `${API_BASE}/api/v1/hotspots?start_date=${dateRange?.startDate}&end_date=${dateRange?.endDate}&limit=10000`;
-        const response = await fetch(url, { signal: controller.signal });
-        clearTimeout(timeout);
-        if (!response.ok) {
-          const err = new Error(`Backend returned ${response.status}`);
-          err.status = response.status;
-          throw err;
-        }
-        const data = await response.json();
-        const hotspots = Array.isArray(data?.hotspots) ? data.hotspots : (Array.isArray(data?.observations) ? data.observations : []);
-        if (cancelled) return;
-
-        // Normalize hotspot fields for Dashboard, MetricCards, and all child components
-        const normalized = hotspots.map(h => ({
-          ...h,
-          brightness: Number(h.bright_ti4 || h.brightness || 0),
-          bright_ti4: Number(h.bright_ti4 || h.brightness || 0),
-          bright_ti5: Number(h.bright_ti5 || 0),
-          frp: Number(h.frp || 0),
-          confidence: h.confidence,
-          latitude: Number(h.latitude),
-          longitude: Number(h.longitude),
-          acq_date: h.acq_date,
-          acq_time: h.acq_time,
-          acquisition_datetime: h.acquisition_datetime || `${h.acq_date}T${(h.acq_time || '0000').slice(0, 2)}:${(h.acq_time || '0000').slice(2, 4)}:00Z`,
-          daynight: h.daynight,
-          satellite: h.satellite || 'NOAA-20',
-          event_id: h.event_id || null,
-          observation_id: h.observation_id || (h.id ? `OBS-H-${h.id}` : undefined),
-          persistence_days: h.persistence_days != null ? Number(h.persistence_days) : 1,
-          risk_level: h.risk_level || classifyRisk(h),
-          risk_score: h.risk_score != null ? Number(h.risk_score) : undefined,
-          state: h.state || h.geographic_validation?.state || null,
-          district: h.district || h.geographic_validation?.district || null,
-          city: h.city || h.geographic_validation?.city || null,
-          geographic_validation: h.geographic_validation ? {
-            ...h.geographic_validation,
-            domain: h.geographic_validation.domain || h.domain || 'LAND',
-            state: h.geographic_validation.state || h.state || null,
-            district: h.geographic_validation.district || h.district || null,
-            city: h.geographic_validation.city || h.city || null,
-            source: h.geographic_validation.source || "NOAA GLOBE 1km Land Mask / Natural Earth"
-          } : {
-            domain: h.domain || 'LAND',
-            state: h.state || null,
-            district: h.district || null,
-            city: h.city || null,
-            source: "NOAA GLOBE 1km Land Mask / Natural Earth"
-          }
-        }));
-
-        firesCache.current.set(cacheKey, normalized);
-        setFires(normalized);
-        setIsOnline(true);
-      } catch (error) {
-        if (cancelled) return;
-        console.error('FIRMS error:', error);
-
-        // HTTP 400 Bad Request indicates client parameter validation error, NOT server/network failure.
-        // The backend answered cleanly, so the system is ONLINE.
-        const isClientValidation = error?.status === 400 ||
-                                   (typeof error?.message === 'string' && error.message.includes('400'));
-        if (isClientValidation) {
-          setIsOnline(true);
-          // Do not set fatal pageError that unmounts the dashboard
-        } else {
-          setIsOnline(false);
-          setPageError(error?.name === 'AbortError' ? 'FIRMS request timed out.' : error.message || 'Could not load FIRMS data');
-        }
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    }
-
-    loadFires();
-    return () => { cancelled = true; };
-  }, [dataMode, dateRange.startDate, dateRange.endDate]);
 
 
   /* -------------------------------------------------------
      LOAD VERIFIED EVENTS
   ------------------------------------------------------- */
 
-  const loadVerifiedEvents = async () => {
-    try {
-      setLoadingVerified(true);
-      const response = await fetch(`${API_BASE}/verified-events`);
-      if (response.ok) {
-        const data = await response.json();
-        if (Array.isArray(data?.events)) {
-          setVerifiedEvents(data.events);
-        }
-      }
-    } catch (err) {
-      console.warn("Could not load verified events dataset:", err);
-    } finally {
-      setLoadingVerified(false);
-    }
-  };
-
   useEffect(() => {
-    loadVerifiedEvents();
-  }, []);
+    const controller = new AbortController();
+    setVerificationResult((current) => ({
+      scope: verificationScope,
+      events: current?.scope === verificationScope ? current.events : emptyVerifiedEvents,
+      loading: true,
+    }));
+    async function load() {
+      try {
+        const response = await fetch(`${API_BASE}/verified-events?mode=${encodeURIComponent(verificationScope.dataMode)}`,
+          { signal: controller.signal });
+        if (!response.ok) throw new Error("Verification dataset unavailable");
+        const data = await response.json();
+        if (!Array.isArray(data?.events)) throw new Error("Unexpected verification response");
+        if (!controller.signal.aborted) setVerificationResult({ scope: verificationScope, events: data.events, loading: false });
+      } catch {
+        if (!controller.signal.aborted) setVerificationResult({ scope: verificationScope, unavailable: true, loading: false });
+      }
+    }
+    load();
+    return () => controller.abort();
+  }, [verificationScope, verificationRefresh]);
 
 
   /* -------------------------------------------------------
      SELECT INCIDENT / OVERPASS ASSETS
   ------------------------------------------------------- */
 
-  async function selectIncident(fire) {
+  const selectIncident = useCallback(async (fire, entry, pinned = false) => {
     if (assetControllerRef.current) {
       assetControllerRef.current.abort();
     }
 
-    setSelectedFire(fire);
+    setIncident({ route: entry, fire, pinned });
     setVerifiedLabel(null);
     setVerificationMessage("");
     setAssetError(false);
 
-    const lat = num(fire?.latitude, null);
-    const lon = num(fire?.longitude, null);
+    const point = mapCoordinates(fire?.latitude, fire?.longitude);
 
-    if (lat === null || lon === null) {
+    if (!point) {
       setAssets(null);
       setAssetError(true);
       setLoadingAssets(false);
       return;
     }
 
+    const { lat, lon } = point;
     const key = fireKey(fire);
     const cached = assetCache.current.get(key);
 
@@ -587,6 +412,7 @@ function AppMain() {
         }
 
         const data = await response.json();
+        if (controller.signal.aborted) return;
 
         if (data?.ok === false) {
           if (!cached) {
@@ -596,42 +422,35 @@ function AppMain() {
           return;
         }
 
-        const normalized = {
-          counts: {
-            ...EMPTY_COUNTS,
-            ...(data?.counts || {})
-          },
-          assets: Array.isArray(data?.assets) ? data.assets : [],
-          cached: Boolean(data?.cached),
-          stale: Boolean(data?.stale),
-          warning: data?.warning || null
-        };
+        if (data?.ok !== true || !data.counts || Array.isArray(data.counts) ||
+            typeof data.counts !== "object" || !Array.isArray(data.assets) ||
+            data.assets.some((item) => !item || typeof item !== "object" || Array.isArray(item))) {
+          throw new Error("OpenStreetMap returned invalid infrastructure data.");
+        }
 
-        if (data?.status === "loading") {
-          if (!cached) {
-            setAssets({
-              counts: EMPTY_COUNTS,
-              assets: [],
-              cached: false,
-              stale: false,
-              warning: "OpenStreetMap infrastructure is still loading…"
-            });
-          }
-
+        if (data.status === "loading" && !data.cached) {
           await new Promise((resolve, reject) => {
-            const timer = setTimeout(resolve, 1800);
-            controller.signal.addEventListener(
-              "abort",
-              () => {
-                clearTimeout(timer);
-                reject(new DOMException("Aborted", "AbortError"));
-              },
-              { once: true }
-            );
+            const stop = () => {
+              clearTimeout(timer);
+              reject(new DOMException("Aborted", "AbortError"));
+            };
+            const timer = setTimeout(() => {
+              controller.signal.removeEventListener("abort", stop);
+              resolve();
+            }, 1800);
+            controller.signal.addEventListener("abort", stop, { once: true });
           });
           continue;
         }
 
+        const normalized = {
+          counts: data.fallback ? { industrial: data.counts.industrial } : data.counts,
+          assets: data.assets,
+          cached: Boolean(data.cached),
+          stale: Boolean(data.stale || data.refreshing),
+          fallback: Boolean(data.fallback),
+          warning: data.warning || null,
+        };
         assetCache.current.set(key, normalized);
         setAssets(normalized);
         setAssetError(false);
@@ -656,38 +475,100 @@ function AppMain() {
         setLoadingAssets(false);
       }
     }
-  }
+  }, []);
 
-  function handleSelectFromDashboard(fire) {
-    selectIncident(fire);
-    setActiveTab("map");
-  }
-
-  function handleInspectCoordinates(lat, lon) {
-    setActiveTab("map");
-    setTimeout(() => {
-      window.dispatchEvent(
-        new CustomEvent("agnivision-search-coordinate", {
-          detail: { lat, lon }
-        })
-      );
-    }, 150);
-  }
-
-  function closeIncident() {
-    if (assetControllerRef.current) {
-      assetControllerRef.current.abort();
-      assetControllerRef.current = null;
-    }
-
-    setSelectedFire(null);
+  const closeIncident = useCallback(() => {
+    assetControllerRef.current?.abort();
+    assetControllerRef.current = null;
+    setIncident({ route, fire: null, pinned: false });
     setAssets(null);
     setLoadingAssets(false);
     setAssetError(false);
     setVerifiedLabel(null);
     setVerificationMessage("");
+  }, [route]);
+
+  useLayoutEffect(() => {
+    if (activeTab !== "map" || dismissedMapLink === route) return;
+    if (linkedInspection) {
+      setMapTarget(null);
+      selectIncident(linkedInspection.observation, route, true);
+    } else {
+      closeIncident();
+    }
+  }, [activeTab, route, linkedInspection, selectIncident, closeIncident, dismissedMapLink]);
+
+  const selectMapIncident = useCallback((fire) => {
+    setDismissedMapLink(route);
+    selectIncident(fire, route);
+  }, [selectIncident, route]);
+
+  function dismissMapIncident() {
+    setDismissedMapLink(route);
+    closeIncident();
   }
 
+  function openMapObservation(observation, eventId = observation.event_id) {
+    const id = normalizeTemporalEventId(eventId);
+    const inspection = { observation, mode: dataMode };
+    if (activeTab === "temporal") viewHistory.remember("temporal", id, inspection);
+    const mapRecord = id && normalizeTemporalEventId(observation.event_id) !== id
+      ? { ...observation, event_id: id } : observation;
+    setMapTarget(null);
+    navigate("map", id, { ...inspection, observation: mapRecord });
+  }
+
+  function openTemporal(eventId, observation) {
+    const inspection = observation ? { observation, mode: dataMode } : null;
+    if (activeTab === "map" && inspection) viewHistory.remember("map", eventId, inspection);
+    if (activeTab === "evaluation" && !temporalEventId) viewHistory.remember("evaluation", evaluationEventId, null);
+    navigate("temporal", eventId, inspection);
+  }
+
+  function openEvaluation(eventId, observation) {
+    if (activeTab === "map" && selectedFire) {
+      viewHistory.remember("map", selectedFire.event_id, { observation: selectedFire, mode: dataMode });
+    } else if (activeTab === "temporal" && (observation || !temporalEventId)) {
+      viewHistory.remember("temporal", eventId, observation ? { observation, mode: dataMode } : null);
+    }
+    navigate("evaluation", eventId);
+  }
+
+  function openBaseline(eventId) {
+    if (activeTab === "evaluation" && !temporalEventId) viewHistory.remember("evaluation", evaluationEventId, null);
+    navigate("history", eventId);
+  }
+
+  function navigateTab(tab) {
+    if (activeTab === "evaluation" && tab === "history") return openBaseline(evaluationEventId);
+    const eventId = normalizeTemporalEventId(selectedFire?.event_id);
+    if (activeTab === "map" && eventId && eventId !== "N/A" && eventId !== "EVENT ID UNAVAILABLE") {
+      if (tab === "temporal") return openTemporal(eventId, selectedFire);
+      if (tab === "evaluation") return openEvaluation(eventId);
+    }
+    if (activeTab === "map" && tab !== "map" && selectedFire) {
+      viewHistory.remember("map", eventId, { observation: selectedFire, mode: dataMode });
+    }
+    navigate(tab);
+  }
+
+  const selectTemporalEvent = useCallback((eventId) => navigate("temporal", eventId), [navigate]);
+  const selectEvaluationEvent = useCallback((eventId) => navigate("evaluation", eventId), [navigate]);
+
+  function handleInspectCoordinates(lat, lon) {
+    const coordinates = mapCoordinates(lat, lon);
+    if (!coordinates) return;
+    if (activeTab === "map") closeIncident();
+    setMapTarget(coordinates);
+    navigate("map", "");
+  }
+
+  function changeDataMode(mode) {
+    if (mode === dataMode) return;
+    closeIncident();
+    setMapTarget(null);
+    updateRoute(viewHistory.selectDataset(mode));
+  }
 
   /* -------------------------------------------------------
      VERIFY EVENT
@@ -697,15 +578,16 @@ function AppMain() {
     if (!selectedFire || verifyingEvent || auth.block("verification:write")) return;
     const eventId = String(selectedFire.event_id ?? "").trim();
     if (!eventId) return;
+    const review = visibleMapReview.current;
 
-    const latitude = num(selectedFire?.latitude, null);
-    const longitude = num(selectedFire?.longitude, null);
+    const point = mapCoordinates(selectedFire.latitude, selectedFire.longitude);
 
-    if (latitude === null || longitude === null) {
+    if (!point) {
       setVerificationMessage("Invalid event coordinates.");
       return;
     }
 
+    const { lat: latitude, lon: longitude } = point;
     const counts = assets?.counts || {};
     const nearbyAssets = Array.isArray(assets?.assets) ? assets.assets : [];
 
@@ -724,17 +606,17 @@ function AppMain() {
     };
 
     const features = {
-      brightness: Number(selectedFire?.brightness ?? selectedFire?.bright_ti4 ?? 0),
-      frp: Number(selectedFire?.frp ?? 0),
+      brightness: readTemporalNumber(selectedFire.bright_ti4) ?? readTemporalNumber(selectedFire.brightness),
+      frp: readTemporalNumber(selectedFire.frp),
       confidence: selectedFire?.confidence ?? null,
-      persistence_days: Number(selectedFire?.persistence_days ?? 1),
+      persistence_days: readTemporalNumber(selectedFire.persistence_days),
       day_night: selectedFire?.daynight ?? selectedFire?.day_night ?? null,
-      hospitals_5km: Number(counts.hospitals ?? 0),
-      schools_5km: Number(counts.schools ?? 0),
-      buildings_5km: Number(counts.buildings ?? 0),
-      roads_5km: Number(counts.roads ?? 0),
-      power_5km: Number(counts.power ?? 0),
-      industrial_5km: Number(counts.industrial ?? 0),
+      hospitals_5km: readTemporalNumber(counts.hospitals),
+      schools_5km: readTemporalNumber(counts.schools),
+      buildings_5km: readTemporalNumber(counts.buildings),
+      roads_5km: readTemporalNumber(counts.roads),
+      power_5km: readTemporalNumber(counts.power),
+      industrial_5km: readTemporalNumber(counts.industrial),
       nearest_hospital_m: nearestDistance("hospital"),
       nearest_school_m: nearestDistance("school"),
       nearest_building_m: nearestDistance("building"),
@@ -760,14 +642,18 @@ function AppMain() {
         mode: dataMode,
       });
 
-      setVerifiedLabel(label);
-      setVerificationMessage("Event added to the learning dataset.");
+      if (visibleMapReview.current === review) {
+        setVerifiedLabel(label);
+        setVerificationMessage("Event added to the learning dataset.");
+      }
       loadVerifiedEvents();
     } catch (error) {
       if (error instanceof VerificationConflict) {
         loadVerifiedEvents();
-        setVerificationMessage("Another analyst saved this event. Open Evaluate Event to reload the saved decision.");
-      } else {
+        if (visibleMapReview.current === review) {
+          setVerificationMessage("Another analyst saved this event. Open Evaluate Event to reload the saved decision.");
+        }
+      } else if (visibleMapReview.current === review) {
         setVerificationMessage(error.message || "Verification failed.");
       }
     } finally {
@@ -799,41 +685,17 @@ function AppMain() {
       return;
     }
 
-    const match = raw.match(/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/);
-
-    if (match) {
-      const lat = Number(match[1]);
-      const lon = Number(match[2]);
-
-      if (
-        Number.isFinite(lat) &&
-        Number.isFinite(lon) &&
-        lat >= -90 &&
-        lat <= 90 &&
-        lon >= -180 &&
-        lon <= 180
-      ) {
-        setSearchNoMatch(false);
-        setActiveTab("map");
-        setTimeout(() => {
-          window.dispatchEvent(
-            new CustomEvent("agnivision-search-coordinate", {
-              detail: { lat, lon }
-            })
-          );
-        }, 150);
-        return;
-      } else {
-        setSearchNoMatch(true);
-        return;
-      }
+    const coordinates = parseMapCoordinates(raw);
+    if (coordinates) {
+      setSearchNoMatch(false);
+      handleInspectCoordinates(coordinates.lat, coordinates.lon);
+      return;
     }
 
     const evtMatch = raw.match(/^EVT-\d+$/i);
     if (evtMatch) {
       setSearchNoMatch(false);
-      setTemporalEventId(evtMatch[0].toUpperCase());
-      setActiveTab("temporal");
+      openTemporal(evtMatch[0]);
       return;
     }
 
@@ -854,7 +716,7 @@ function AppMain() {
 
     if (matchFire) {
       setSearchNoMatch(false);
-      handleSelectFromDashboard(matchFire);
+      openMapObservation(matchFire);
       return;
     }
 
@@ -893,24 +755,9 @@ function AppMain() {
     });
   }, [fires, eventFilters, verification, verifiedEventIdSet]);
 
-  const criticalCount = fires.filter(
-    (f) => riskClass(f?.risk_level) === "critical"
-  ).length;
-
-  const highCount = fires.filter(
-    (f) => riskClass(f?.risk_level) === "high"
-  ).length;
-
-  const persistentCount = fires.filter(
-    (f) => num(f?.persistence_days) >= 2
-  ).length;
-
   const helpers = {
     num,
-    riskColor,
     riskClass,
-    confidenceLabel,
-    formatTime,
     assetLabel,
     assetIcon,
     assetColor
@@ -921,11 +768,12 @@ function AppMain() {
      RENDER VIEW CONTENT
   ------------------------------------------------------- */
 
+  const Navigation = activeTab === "dashboard" ? DashboardNavigation : Navbar;
   return (
-    <div className="gis-app" data-theme={theme}>
-      <Navbar
+    <div className="gis-app" data-view={activeTab} data-theme={activeTheme}>
+      <Navigation
         activeTab={activeTab}
-        setActiveTab={setActiveTab}
+        setActiveTab={navigateTab}
         searchText={searchText}
         setSearchText={setSearchText}
         onSearch={runSearch}
@@ -933,12 +781,9 @@ function AppMain() {
         onDismissSearchNoMatch={() => setSearchNoMatch(false)}
         isOnline={isOnline}
         dataMode={dataMode}
-        setDataMode={(mode) => {
-          closeIncident();
-          setDataMode(mode);
-        }}
-        theme={theme}
-        setTheme={setTheme}
+        setDataMode={changeDataMode}
+        theme={activeTheme}
+        setTheme={activeTab === "dashboard" ? setDashboardTheme : activeTab === "map" ? setMapTheme : setTheme}
       />
 
       <div className="app-main-body">
@@ -946,46 +791,53 @@ function AppMain() {
           {activeTab === "dashboard" && (
             <Dashboard
               fires={fires}
+              observationTotal={observationTotal}
               loading={loading}
               error={pageError}
               verifiedEvents={verifiedEvents}
               loadingVerified={loadingVerified}
-              onSelectObservation={handleSelectFromDashboard}
+              verificationUnavailable={verificationUnavailable}
+              onSelectObservation={openMapObservation}
               onInspectCoordinates={handleInspectCoordinates}
               selectedFire={selectedFire}
               dateRange={dateRange}
               setDateRange={setDateRange}
+              dataMode={dataMode}
+              onRetryObservations={retryObservations}
+              onOpenMap={() => navigate("map")}
             />
           )}
 
           {activeTab === "verification" && (
             <VerificationView
+              key={dataMode}
+              dataMode={dataMode}
               fires={fires}
               verifiedEvents={verifiedEvents}
               loadingVerified={loadingVerified}
-              onSelectObservation={handleSelectFromDashboard}
+              onSelectObservation={openMapObservation}
               onInspectCoordinates={handleInspectCoordinates}
-              onOpenEvaluation={(eventId) => {
-                setTemporalEventId(eventId);
-                setActiveTab("evaluation");
-              }}
-              onOpenTemporal={(eventId) => {
-                setTemporalEventId(eventId);
-                setActiveTab("temporal");
-              }}
+              onOpenEvaluation={openEvaluation}
+              onOpenTemporal={openTemporal}
               onRefreshVerified={loadVerifiedEvents}
             />
           )}
 
           {activeTab === "map" && (
             <GeoMap
-              fires={fires}
               filteredFires={filteredFires}
+              incidentLoading={loading}
+              incidentError={pageError}
+              mapTarget={mapTarget}
+              consumeMapTarget={consumeMapTarget}
               dateRange={dateRange}
               setDateRange={setDateRange}
               selectedFire={selectedFire}
-              selectIncident={selectIncident}
-              closeIncident={closeIncident}
+              selectIncident={selectMapIncident}
+              pinnedInspection={pinnedInspection}
+              closeIncident={dismissMapIncident}
+              mapLinkStatus={mapHistory.status === "ready" && !resolvedInspection ? "unlocated" : mapHistory.status}
+              retryMapLink={mapHistory.retry}
               assets={assets}
               loadingAssets={loadingAssets}
               assetError={assetError}
@@ -1002,49 +854,32 @@ function AppMain() {
               verifyingEvent={verifyingEvent}
               verificationMessage={verificationMessage}
               verifySelectedEvent={verifySelectedEvent}
-              criticalCount={criticalCount}
-              highCount={highCount}
-              persistentCount={persistentCount}
               helpers={helpers}
               dataMode={dataMode}
-              setDataMode={(mode) => {
-                closeIncident();
-                setDataMode(mode);
-              }}
-              onOpenEvaluation={(eventId) => {
-                if (eventId) setTemporalEventId(eventId);
-                setActiveTab("evaluation");
-              }}
-              onOpenTemporal={(eventId) => {
-                if (eventId) setTemporalEventId(eventId);
-                setActiveTab("temporal");
-              }}
+              setDataMode={changeDataMode}
+              onOpenEvaluation={openEvaluation}
+              onOpenTemporal={openTemporal}
             />
           )}
 
           {activeTab === "temporal" && (
             <TemporalExplorer
-              initialEventId={temporalEventId || selectedFire?.event_id || (dataMode === "india" ? "EVT-000111" : "EVT-000029")}
+              eventId={temporalEventId}
+              onSelectEvent={selectTemporalEvent}
+              linkedObservation={linkedInspection?.observation}
               dataMode={dataMode}
-              onSelectObservation={handleSelectFromDashboard}
-              onOpenEvaluation={(eventId) => {
-                setTemporalEventId(eventId);
-                setActiveTab("evaluation");
-              }}
+              onSelectObservation={openMapObservation}
+              onOpenEvaluation={openEvaluation}
             />
           )}
 
           {activeTab === "evaluation" && (
             <EventEvaluation
-              initialEventId={temporalEventId || selectedFire?.event_id || (dataMode === "india" ? "EVT-000111" : "EVT-000029")}
+              initialEventId={evaluationEventId}
               dataMode={dataMode}
-              onSelectEvent={(eventId) => {
-                if (eventId) setTemporalEventId(eventId);
-              }}
-              onOpenTemporal={(eventId) => {
-                if (eventId) setTemporalEventId(eventId);
-                setActiveTab("temporal");
-              }}
+              onSelectEvent={selectEvaluationEvent}
+              onOpenTemporal={openTemporal}
+              onOpenBaseline={openBaseline}
               verifiedEvents={verifiedEvents}
               onRefreshVerified={loadVerifiedEvents}
             />
@@ -1054,6 +889,9 @@ function AppMain() {
             <HistoryView
               initialEventId={temporalEventId}
               dataMode={dataMode}
+              onSelectEvent={(eventId) => navigate("history", eventId)}
+              onOpenTemporal={openTemporal}
+              onOpenEvaluation={openEvaluation}
             />
           )}
         </Suspense>

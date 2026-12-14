@@ -17,18 +17,22 @@ export default function Navbar({
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const searchBoxRef = useRef(null);
+  const menuToggleRef = useRef(null);
 
   useEffect(() => {
     const closeOnEscape = (event) => {
       if (event.key === "Escape") {
-        setMenuOpen(false);
+        if (menuOpen) {
+          setMenuOpen(false);
+          menuToggleRef.current?.focus();
+        }
         if (onDismissSearchNoMatch) onDismissSearchNoMatch();
       }
     };
 
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [onDismissSearchNoMatch]);
+  }, [menuOpen, onDismissSearchNoMatch]);
 
   useEffect(() => {
     if (!searchNoMatch) return;
@@ -65,6 +69,7 @@ export default function Navbar({
       <button
         type="button"
         className="mobile-menu-toggle"
+        ref={menuToggleRef}
         onClick={() => setMenuOpen((open) => !open)}
         aria-expanded={menuOpen}
         aria-controls="primary-navigation"
@@ -79,6 +84,7 @@ export default function Navbar({
         <button
           type="button"
           className={`nav-tab-btn ${activeTab === "dashboard" ? "active" : ""}`}
+          aria-current={activeTab === "dashboard" ? "page" : undefined}
           onClick={() => navigateTo("dashboard")}
         >
           Dashboard
@@ -86,6 +92,7 @@ export default function Navbar({
         <button
           type="button"
           className={`nav-tab-btn ${activeTab === "verification" ? "active" : ""}`}
+          aria-current={activeTab === "verification" ? "page" : undefined}
           onClick={() => navigateTo("verification")}
         >
           Verification
@@ -93,6 +100,7 @@ export default function Navbar({
         <button
           type="button"
           className={`nav-tab-btn ${activeTab === "map" ? "active" : ""}`}
+          aria-current={activeTab === "map" ? "page" : undefined}
           onClick={() => navigateTo("map")}
         >
           Geo Map
@@ -100,6 +108,7 @@ export default function Navbar({
         <button
           type="button"
           className={`nav-tab-btn ${activeTab === "temporal" ? "active" : ""}`}
+          aria-current={activeTab === "temporal" ? "page" : undefined}
           onClick={() => navigateTo("temporal")}
         >
           Temporal Explorer
@@ -107,6 +116,7 @@ export default function Navbar({
         <button
           type="button"
           className={`nav-tab-btn ${activeTab === "evaluation" ? "active" : ""}`}
+          aria-current={activeTab === "evaluation" ? "page" : undefined}
           onClick={() => navigateTo("evaluation")}
         >
           Event Evaluation
@@ -114,9 +124,10 @@ export default function Navbar({
         <button
           type="button"
           className={`nav-tab-btn ${activeTab === "history" ? "active" : ""}`}
+          aria-current={activeTab === "history" ? "page" : undefined}
           onClick={() => navigateTo("history")}
         >
-          History
+          Historical Baseline
         </button>
       </nav>
 

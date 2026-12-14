@@ -75,21 +75,21 @@ export default function VerificationSummary({
                       <div className="verified-obs-cell">
                         <div style={{ display: "flex", alignItems: "center", gap: "6px", marginBottom: "2px" }}>
                           {eventId ? (
-                            <strong style={{ color: "#ea580c", fontFamily: "monospace", fontSize: "13px" }}>
+                            <strong style={{ color: "var(--dash-accent, #ea580c)", fontFamily: "monospace", fontSize: "13px" }}>
                               {eventId}
                             </strong>
                           ) : (
-                            <span style={{ fontSize: "11px", color: "#64748b", fontStyle: "italic" }}>
+                            <span style={{ fontSize: "11px", color: "var(--dash-muted, #64748b)", fontStyle: "italic" }}>
                               Discrete Observation
                             </span>
                           )}
                         </div>
-                        <div style={{ fontSize: "12px", color: "#334155" }}>
+                        <div style={{ fontSize: "12px", color: "var(--dash-text, #334155)" }}>
                           {Number.isFinite(lat) ? lat.toFixed(5) : "—"},{" "}
                           {Number.isFinite(lon) ? lon.toFixed(5) : "—"}
                         </div>
                         {acquisitionDisplay && (
-                          <small style={{ color: "#64748b", marginTop: "2px", display: "block" }}>
+                          <small style={{ color: "var(--dash-muted, #64748b)", marginTop: "2px", display: "block" }}>
                             {acquisitionDisplay}
                           </small>
                         )}

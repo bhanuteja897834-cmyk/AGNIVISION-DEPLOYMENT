@@ -58,7 +58,7 @@ export default function VerificationView({
       verifiedEvents.forEach((v) => {
         const eid = v.event_id;
         if (eid && !classifications[eid]) {
-          fetch(`${API_BASE}/events/${eid}/classification`)
+          fetch(`${API_BASE}/events/${encodeURIComponent(eid)}/classification?mode=${encodeURIComponent(dataMode)}`)
             .then((res) => (res.ok ? res.json() : null))
             .then((data) => {
               if (active && data?.classification) {
@@ -75,30 +75,16 @@ export default function VerificationView({
     return () => {
       active = false;
     };
-  }, [verifiedEvents]);
+  }, [verifiedEvents, dataMode]);
 
   // Map events with verification records
   const enrichedEvents = useMemo(() => {
     return eventsList.map((e) => {
       const eid = e.event_id;
-      // Match against verifiedEvents by event_id or centroid proximity
+      // App supplies the public summary for this dataset only.
       const vMatch = verifiedEvents.find((v) => {
         const vEid = v.event_id;
-        if (vEid) {
-          return Boolean(eid && vEid.toUpperCase() === eid.toUpperCase());
-        }
-        const vLat = v.event?.latitude;
-        const vLon = v.event?.longitude;
-        const cLat = Number(e.centroid?.latitude);
-        const cLon = Number(e.centroid?.longitude);
-        return (
-          Number.isFinite(vLat) &&
-          Number.isFinite(vLon) &&
-          Number.isFinite(cLat) &&
-          Number.isFinite(cLon) &&
-          Math.abs(vLat - cLat) < 0.01 &&
-          Math.abs(vLon - cLon) < 0.01
-        );
+        return Boolean(eid && vEid && vEid.trim().toUpperCase() === eid.trim().toUpperCase());
       });
 
       return {

@@ -10,7 +10,7 @@ TOTP seeds, or secrets.
 
 | Workflow | Backend address | Vite `VITE_API_BASE` |
 | --- | --- | --- |
-| [Standard local development](../README.md#standard-local-backend-fastapi--python-314-port-8001) | `http://127.0.0.1:8001` | `http://127.0.0.1:8001` |
+| [Standard local development](../README.md#start-the-backend) | `http://127.0.0.1:8001` | `http://127.0.0.1:8001` |
 | [Isolated Windows authentication checks](#isolated-windows-startup-and-health-check) | `http://127.0.0.1:8002` | `http://127.0.0.1:8002` |
 
 For the standard workflow, run `python -m uvicorn main:app --host 127.0.0.1 --port 8001 --workers 1`
@@ -85,6 +85,7 @@ own before starting FastAPI.
 ```powershell
 .\scripts\start-isolated-backend.ps1
 # Use -PythonExecutable with the path to python.exe when using a virtual environment.
+# For optional Auth testing, pass -SupabaseIssuer with the paired HTTPS issuer.
 ```
 
 The script stages the application modules and FIRMS package with their original

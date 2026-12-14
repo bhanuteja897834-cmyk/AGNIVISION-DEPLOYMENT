@@ -42,7 +42,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
         identity = cls.enterClassContext(synthetic_auth(main_module.app))
         cls.client = TestClient(main_module.app, headers=identity.headers("verification:write", "verification:read"))
         # Pre-warm events
-        fires = cls.client.get("/fires?mode=eastern_india").raise_for_status().json()["fires"]
+        fires = cls.client.get("/fires").raise_for_status().json()["fires"]
         cls.sample_fire = fires[0]
         cls.client.get("/events")
 
@@ -62,6 +62,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
             # Keep a sample unverified event (EVT-000003 is not in verified list)
             # Add EVT-000002 as already verified
             {
+                "dataset": "eastern_india",
                 "event_id": "EVT-000002",
                 "label": "INDUSTRIAL_HEAT",
                 "verified": True,
@@ -82,6 +83,9 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
             main_module.VERIFIED_EVENTS = self.original_verified_events
             main_module.save_verified_events = self.original_save_verified_events
 
+    def write_demo_verification(self, payload):
+        return self.client.post("/verify-event", json={**payload, "mode": "eastern_india"})
+
     def _verify_with_controlled_prediction(self, payload):
         real_predict_event = main_module.ml_model_service.predict_event
 
@@ -98,7 +102,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
             patch.object(main_module, "VERIFICATION_FILE", str(Path(directory) / "verified_events.json")),
             patch.object(main_module, "save_verified_events", self.original_save_verified_events),
         ):
-            response = self.client.post("/verify-event", json=payload)
+            response = self.write_demo_verification(payload)
             self.assertEqual(response.status_code, 200)
             record = response.json()["record"]
             stored_records = main_module.load_verified_events()
@@ -115,7 +119,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
         self.assertEqual(self.sample_fire["u10"], 2.17)
 
         # EVT-000003 is unverified
-        res = self.client.get("/events/EVT-000003/verification")
+        res = self.client.get("/events/EVT-000003/verification?mode=eastern_india")
         self.assertEqual(res.status_code, 200)
         data = res.json()
         self.assertEqual(data["event_id"], "EVT-000003")
@@ -124,7 +128,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
         self.assertIsNone(data["label"])
         self.assertNotIn("record", data)
 
-        details = self.client.get("/events/EVT-000003/verification/details")
+        details = self.client.get("/events/EVT-000003/verification/details?mode=eastern_india")
         self.assertEqual(details.status_code, 200)
         self.assertIsNone(details.json()["record"])
 
@@ -137,7 +141,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
             "notes": "Analyst verified visible plume signature.",
             "system_classification_at_review": "ACTIVE_FIRE"
         }
-        res = self.client.post("/verify-event", json=payload)
+        res = self.write_demo_verification(payload)
         self.assertEqual(res.status_code, 200)
         data = res.json()
         self.assertTrue(data["ok"])
@@ -154,7 +158,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
             "event_id": "EVT-999999",
             "label": "ACTIVE_FIRE"
         }
-        res = self.client.post("/verify-event", json=payload)
+        res = self.write_demo_verification(payload)
         self.assertEqual(res.status_code, 404)
         self.assertIn("not found", res.json()["detail"].lower())
 
@@ -165,7 +169,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
             "event_id": "EVT-000003",
             "label": "RANDOM_FIRE_LABEL"
         }
-        res = self.client.post("/verify-event", json=payload)
+        res = self.write_demo_verification(payload)
         self.assertEqual(res.status_code, 400)
         self.assertIn("allowed_labels", str(res.json()))
 
@@ -176,7 +180,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
             "event_id": "EVT-000003",
             "notes": "Forgot to supply label"
         }
-        res = self.client.post("/verify-event", json=payload)
+        res = self.write_demo_verification(payload)
         self.assertEqual(res.status_code, 400)
 
     # 6. Verification notes
@@ -188,7 +192,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
             "label": "WILDLAND_FIRE",
             "notes": notes_text
         }
-        res = self.client.post("/verify-event", json=payload)
+        res = self.write_demo_verification(payload)
         self.assertEqual(res.status_code, 200)
         data = res.json()
         self.assertEqual(data["record"]["notes"], notes_text)
@@ -197,14 +201,14 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
     # 7. Duplicate / update verification
     def test_07_duplicate_verification(self):
         # EVT-000002 is already verified as INDUSTRIAL_HEAT in setUp
-        details = self.client.get("/events/EVT-000002/verification/details").raise_for_status().json()
+        details = self.client.get("/events/EVT-000002/verification/details?mode=eastern_india").raise_for_status().json()
         payload = {
             "expected_revision": details["revision"],
             "event_id": "EVT-000002",
             "label": "UNKNOWN",
             "notes": "Updated decision upon closer inspection."
         }
-        res = self.client.post("/verify-event", json=payload)
+        res = self.write_demo_verification(payload)
         self.assertEqual(res.status_code, 200)
         data = res.json()
         self.assertTrue(data["replaced_existing"])
@@ -215,7 +219,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
 
     # 8. Existing verification retrieval
     def test_08_existing_verification_retrieval(self):
-        res = self.client.get("/events/EVT-000002/verification")
+        res = self.client.get("/events/EVT-000002/verification?mode=eastern_india")
         self.assertEqual(res.status_code, 200)
         data = res.json()
         self.assertEqual(data["status"], "VERIFIED")
@@ -235,7 +239,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
             "label": "AGRICULTURAL_BURNING",
             "notes": "Human analyst verification decision."
         }
-        self.client.post("/verify-event", json=payload)
+        self.write_demo_verification(payload)
 
         # Check system classification after
         cls_after = self.client.get("/events/EVT-000003/classification").json()
@@ -250,7 +254,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
             "event_id": "EVT-000003",
             "label": "WILDLAND_FIRE"
         }
-        self.client.post("/verify-event", json=payload)
+        self.write_demo_verification(payload)
         hist_after = self.client.get("/events/EVT-000003/history").json()
         self.assertEqual(hist_after["observation_count"], hist_before["observation_count"])
         self.assertEqual(hist_after["brightness_summary"], hist_before["brightness_summary"])
@@ -264,7 +268,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
             "event_id": "EVT-000003",
             "label": "INDUSTRIAL_HEAT"
         }
-        self.client.post("/verify-event", json=payload)
+        self.write_demo_verification(payload)
         evi_after = self.client.get("/events/EVT-000003/evidence").json()
         self.assertEqual(evi_after["thermal"], evi_before["thermal"])
         self.assertEqual(evi_after["temporal"], evi_before["temporal"])
@@ -277,13 +281,13 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
             "event_id": "EVT-000003",
             "label": "ACTIVE_FIRE"
         }
-        self.client.post("/verify-event", json=payload)
+        self.write_demo_verification(payload)
         anom_after = self.client.get("/events/EVT-000003/anomaly").json()
         self.assertEqual(anom_after["interpretation"], anom_before["interpretation"])
 
     # 13. Verification endpoint response structure
     def test_13_verification_endpoint_response(self):
-        res = self.client.get("/events/EVT-000002/verification/details")
+        res = self.client.get("/events/EVT-000002/verification/details?mode=eastern_india")
         self.assertEqual(res.status_code, 200)
         data = res.json()
         keys = ["event_id", "status", "verified", "label", "verified_at", "updated_at", "notes", "system_classification_at_review", "record"]
@@ -297,9 +301,9 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
             "event_id": "EVT-000001",
             "label": "ACTIVE_FIRE"
         }
-        res = self.client.post("/verify-event", json=payload)
+        res = self.write_demo_verification(payload)
         self.assertEqual(res.status_code, 200)
-        list_res = self.client.get("/verified-events").json()
+        list_res = self.client.get("/verified-events?mode=eastern_india").json()
         self.assertGreaterEqual(len(list_res["events"]), 2)
 
     # 15. UNKNOWN human verification
@@ -310,7 +314,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
             "label": "UNKNOWN",
             "notes": "Insufficient resolution to verify source."
         }
-        res = self.client.post("/verify-event", json=payload)
+        res = self.write_demo_verification(payload)
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.json()["label"], "UNKNOWN")
 
@@ -324,7 +328,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
                 "event_id": "EVT-000003",
                 "label": lbl
             }
-            res = self.client.post("/verify-event", json=payload)
+            res = self.write_demo_verification(payload)
             self.assertEqual(res.status_code, 200, f"Failed for label: {lbl}")
             self.assertEqual(res.json()["label"], lbl)
             self.assertNotEqual(res.json()["revision"], revision)
@@ -338,7 +342,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
             "label": "INDUSTRIAL_HEAT",
             "notes": "Analyst verified recurring industrial heat source."
         }
-        res = self.client.post("/verify-event", json=payload)
+        res = self.write_demo_verification(payload)
         self.assertEqual(res.status_code, 200)
         rec = res.json()["record"]
         self.assertTrue(rec["ai_snapshot_available"])
@@ -366,7 +370,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
             "event_id": "EVT-000029",
             "label": "INDUSTRIAL_HEAT"
         }
-        res = self.client.post("/verify-event", json=payload)
+        res = self.write_demo_verification(payload)
         self.assertEqual(res.status_code, 200)
         ai_snap = res.json()["record"]["ai_snapshot"]
         self.assertIsNotNone(ai_snap["assessment_explanation"])
@@ -388,7 +392,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
     # 21. Historical records without AI snapshot remain readable without errors
     def test_21_historical_records_readable_without_ai_snapshot(self):
         # In setUp, EVT-000002 has no ai_snapshot
-        res = self.client.get("/events/EVT-000002/verification/details")
+        res = self.client.get("/events/EVT-000002/verification/details?mode=eastern_india")
         self.assertEqual(res.status_code, 200)
         data = res.json()
         self.assertEqual(data["status"], "VERIFIED")
@@ -406,7 +410,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
 
     # 23. Public counts and authenticated dataset completeness
     def test_23_enhanced_verified_events_endpoint(self):
-        res = self.client.get("/verified-events")
+        res = self.client.get("/verified-events?mode=eastern_india")
         self.assertEqual(res.status_code, 200)
         data = res.json()
         self.assertEqual(set(data), {"ok", "count", "events"})

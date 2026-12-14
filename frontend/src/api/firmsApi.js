@@ -65,11 +65,8 @@ export async function fetchFIRMSHotspots({
   const data = await response.json();
 
   // Support both 'hotspots' and 'observations' keys, and 'total' / 'total_matching'
-  const hotspotsList = Array.isArray(data.hotspots)
-    ? data.hotspots
-    : Array.isArray(data.observations)
-    ? data.observations
-    : [];
+  const hotspotsList = Array.isArray(data?.hotspots) ? data.hotspots : data?.observations;
+  if (!Array.isArray(hotspotsList)) throw new Error("FIRMS hotspot response is unavailable.");
 
   const total =
     typeof data.total === "number"

@@ -120,7 +120,7 @@ class TestBackendLifespan(unittest.TestCase):
         legacy.write_bytes(legacy_bytes)
         target = self.railway_verification_file()
         target.write_bytes(b"[]")
-        records = [{"event_id": "EVT-TEST", "label": "ACTIVE_FIRE", "revision": "saved", "notes": "Synthetic note"}]
+        records = [{"dataset": "india", "event_id": "EVT-TEST", "label": "ACTIVE_FIRE", "revision": "saved", "notes": "Synthetic note"}]
         with TestClient(main.app) as client:
             self.assertEqual(main.VERIFIED_EVENTS, [])
             self.assertEqual(client.get("/verified-events").json()["count"], 0)

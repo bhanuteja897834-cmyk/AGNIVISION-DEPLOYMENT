@@ -74,6 +74,7 @@ import joblib
 import numpy as np
 import pandas as pd
 import sklearn
+from sklearn.ensemble import RandomForestClassifier
 
 from weather_service import get_weather_for_location
 from ml_context import context_registry_manager
@@ -85,6 +86,18 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_VERSION_V1 = "v1_25feature_production"
 MODEL_VERSION_V2 = "v2_28feature_candidate_b"
 MODEL_VERSION_V3 = "v3_28feature_6class"
+
+MODEL_VERSION_ALIASES = {
+    "v1": MODEL_VERSION_V1,
+    MODEL_VERSION_V1: MODEL_VERSION_V1,
+    "v2": MODEL_VERSION_V2,
+    "candidate_b": MODEL_VERSION_V2,
+    MODEL_VERSION_V2: MODEL_VERSION_V2,
+    "v3": MODEL_VERSION_V3,
+    "candidate_v3": MODEL_VERSION_V3,
+    "6class": MODEL_VERSION_V3,
+    MODEL_VERSION_V3: MODEL_VERSION_V3,
+}
 
 # V1 Production model paths
 MODEL_ZIP_PATH = os.path.join(BASE_DIR, "data", "new_dataset", "AGNIVISION_final_model.zip")
@@ -101,10 +114,12 @@ MODEL_CANDIDATE_PATHS_V2 = [
     os.path.join(BASE_DIR, "data", "ml_training_v2", "models", "Candidate_B_28Features_BalancedSubsample.joblib"),
 ]
 
-# V3 Candidate model paths (6-class true classifier)
-MODEL_CANDIDATE_PATHS_V3 = [
+# V3 flat and legacy hierarchical candidate paths
+MODEL_CANDIDATE_PATHS_V3_FLAT = [
     os.path.join(BASE_DIR, "data", "models", "Candidate_V3_6Classes_28Features.joblib"),
     os.path.join(BASE_DIR, "data", "ml_training_v3", "models", "Candidate_V3_6Classes_28Features.joblib"),
+]
+MODEL_CANDIDATE_PATHS_V3 = MODEL_CANDIDATE_PATHS_V3_FLAT + [
     os.path.join(BASE_DIR, "data", "models", "Candidate_V3_D_Hierarchical_Bundle.joblib"),
     os.path.join(BASE_DIR, "data", "ml_training_v3", "models", "Candidate_V3_D_Hierarchical_Bundle.joblib"),
 ]
@@ -165,6 +180,46 @@ TARGET_CLASSES_V3 = [
 ]
 
 GRID_CELL_DEG = 0.1
+
+
+def _flat_classifier_metadata(model, expected_features, expected_classes):
+    """Validate the flat model's input and output contract before marking it loaded."""
+    if not isinstance(model, RandomForestClassifier) or getattr(model, "n_features_in_", None) != len(expected_features):
+        raise ValueError("Expected a fitted flat Random Forest with the correct feature count")
+    feature_names = list(getattr(model, "feature_names_in_", expected_features))
+    if feature_names != expected_features:
+        raise ValueError("Unexpected model feature order")
+
+    raw_classes = list(model.classes_)
+    if all(isinstance(label, (int, np.integer)) for label in raw_classes):
+        if set(raw_classes) != set(range(len(expected_classes))) or len(raw_classes) != len(expected_classes):
+            raise ValueError("Unexpected model class indices")
+        mapping = {int(label): expected_classes[int(label)] for label in raw_classes}
+    else:
+        if set(raw_classes) != set(expected_classes) or len(raw_classes) != len(expected_classes):
+            raise ValueError("Unexpected model class labels")
+        mapping = {str(label): str(label) for label in raw_classes}
+    return feature_names, mapping
+
+
+def _model_type(model):
+    if isinstance(model, dict) and "stage1" in model:
+        return "HierarchicalRandomForestClassifier"
+    return type(model).__name__ if model is not None else None
+
+
+def _unavailable_prediction(reason, requested_version, features=None):
+    return {
+        "status": "unavailable",
+        "reason": reason,
+        "predicted_class": None,
+        "confidence": None,
+        "probabilities": None,
+        "features_used": features,
+        "requested_model_version": requested_version,
+        "model_version": None,
+        "model_type": None,
+    }
 
 
 def validate_feature_vector(
@@ -230,11 +285,13 @@ class MLModelService:
         self._v3_classes: List[str] = []
         self._v3_n_estimators: Optional[int] = None
         self._v3_is_loaded = False
+        self._v3_is_hierarchical = False
         self._v3_load_error: Optional[str] = None
 
         self._sklearn_version: str = sklearn.__version__
-        self._default_model_version: str = os.getenv("AGNIVISION_DEFAULT_MODEL_VERSION", MODEL_VERSION_V3)
-        self._load_lock = threading.Lock()
+        configured_version = os.getenv("AGNIVISION_DEFAULT_MODEL_VERSION", MODEL_VERSION_V3)
+        self._default_model_version = MODEL_VERSION_ALIASES.get(configured_version.strip().lower(), MODEL_VERSION_V1)
+        self._load_lock = threading.RLock()
 
         # Railway-safe startup: load only the configured default model.
         # V2/V3 are loaded on demand when requested to prevent OOM kills within 1 GB limit.
@@ -284,29 +341,19 @@ class MLModelService:
             except Exception:
                 pass
 
-    def _ensure_model_loaded(self, version: Optional[str] = None) -> bool:
-        """
-        Ensures only the requested model version is loaded into memory.
-        Unloads any other models currently in memory to prevent exceeding Railway 1 GB RAM.
-        Returns True if the target model is loaded and ready, False otherwise.
-        """
+    def _ensure_model_loaded(self, version: Optional[str] = None, *, flat_v3: bool = False) -> bool:
+        """Load the requested version, evicting the other models to limit memory."""
         norm_v = self._normalize_version(version)
-
-        if self.is_ready(norm_v):
-            return True
-
         with self._load_lock:
-            if self.is_ready(norm_v):
+            if self.is_ready(norm_v, flat_v3=flat_v3):
                 return True
 
             self._unload_models_except(norm_v)
 
             if norm_v == MODEL_VERSION_V3:
-                return self._load_v3_model()
-
+                return self._load_v3_model(flat_only=flat_v3)
             if norm_v == MODEL_VERSION_V2:
                 return self._load_v2_model()
-
             return self._load_v1_model()
 
     def is_available(self, version: Optional[str] = None) -> bool:
@@ -320,8 +367,10 @@ class MLModelService:
 
     def load_model(self, version: Optional[str] = None) -> bool:
         """Loads model into memory. By default loads only the configured default model."""
-        target = version or self._default_model_version
-        return self._ensure_model_loaded(target)
+        if version is None:
+            return self._ensure_model_loaded()
+        target = MODEL_VERSION_ALIASES.get(version.strip().lower())
+        return target is not None and self._ensure_model_loaded(target, flat_v3=target == MODEL_VERSION_V3)
 
     def _load_v1_model(self) -> bool:
         """Safely loads V1 production model without modifying AGNIVISION_final_model.zip."""
@@ -394,6 +443,9 @@ class MLModelService:
         if self._v2_is_loaded and self._v2_model is not None:
             return True
 
+        self._v2_model_path = None
+        self._v2_classes = []
+        self._v2_n_estimators = None
         for path in MODEL_CANDIDATE_PATHS_V2:
             if os.path.exists(path):
                 self._v2_model_path = path
@@ -405,22 +457,12 @@ class MLModelService:
                     if hasattr(model, "n_jobs"):
                         model.n_jobs = 1
 
+                    self._v2_feature_names, self._v2_class_mapping = _flat_classifier_metadata(
+                        model, EXPECTED_FEATURES_V2, TARGET_CLASSES_V2
+                    )
                     self._v2_model = model
-                    raw_classes = list(getattr(model, "classes_", []))
-                    if raw_classes and isinstance(raw_classes[0], (int, np.integer)):
-                        class_names = ["AGRICULTURAL_FIRE", "FOREST_FIRE", "GAS_FLARE", "INDUSTRIAL_FIRE"]
-                        self._v2_classes = class_names
-                        self._v2_class_mapping = {int(c): class_names[int(c)] if int(c) < len(class_names) else str(c) for c in raw_classes}
-                    else:
-                        self._v2_classes = [str(c) for c in raw_classes]
-                        self._v2_class_mapping = {c: str(c) for c in raw_classes}
-
+                    self._v2_classes = list(self._v2_class_mapping.values())
                     self._v2_n_estimators = getattr(model, "n_estimators", None)
-                    feature_names = getattr(model, "feature_names_in_", None)
-                    if feature_names is not None:
-                        self._v2_feature_names = list(feature_names)
-                    else:
-                        self._v2_feature_names = list(EXPECTED_FEATURES_V2)
 
                     self._v2_is_loaded = True
                     self._v2_load_error = None
@@ -436,16 +478,23 @@ class MLModelService:
                     self._v2_model = None
                     self._v2_is_loaded = False
 
-        self._v2_load_error = f"V2 model artifact not found in candidate paths: {MODEL_CANDIDATE_PATHS_V2}"
+        self._v2_load_error = "No usable V2 model artifact was found."
         logger.warning(f"[ML_MODEL] {self._v2_load_error}")
         return False
 
-    def _load_v3_model(self) -> bool:
-        """Loads V3 6-class (28 features) model from disk."""
-        if self._v3_is_loaded and self._v3_model is not None:
+    def _load_v3_model(self, *, flat_only: bool = False) -> bool:
+        """Load the flat estimator or, for unversioned inference, a hierarchical candidate."""
+        if self.is_ready(MODEL_VERSION_V3, flat_v3=flat_only):
             return True
 
-        for path in MODEL_CANDIDATE_PATHS_V3:
+        self._v3_model = None
+        self._v3_is_loaded = False
+        self._v3_is_hierarchical = False
+        self._v3_model_path = None
+        self._v3_classes = []
+        self._v3_n_estimators = None
+        paths = MODEL_CANDIDATE_PATHS_V3_FLAT if flat_only else MODEL_CANDIDATE_PATHS_V3
+        for path in paths:
             if os.path.exists(path):
                 self._v3_model_path = path
                 try:
@@ -456,8 +505,8 @@ class MLModelService:
                     if hasattr(model, "n_jobs"):
                         model.n_jobs = 1
 
-                    self._v3_model = model
-                    if isinstance(model, dict) and "stage1" in model:
+                    if not flat_only and isinstance(model, dict) and "stage1" in model:
+                        self._v3_model = model
                         self._v3_is_hierarchical = True
                         self._v3_classes = list(TARGET_CLASSES_V3)
                         self._v3_n_estimators = 700
@@ -470,29 +519,12 @@ class MLModelService:
                         )
                         return True
 
-                    self._v3_is_hierarchical = False
-                    raw_classes = list(getattr(model, "classes_", []))
-                    class_names_v3 = [
-                        "AGRICULTURAL_FIRE",
-                        "FOREST_FIRE",
-                        "GAS_FLARE",
-                        "INDUSTRIAL_FIRE",
-                        "OTHER_THERMAL_EVENT",
-                        "UNKNOWN"
-                    ]
-                    if raw_classes and isinstance(raw_classes[0], (int, np.integer)):
-                        self._v3_classes = class_names_v3
-                        self._v3_class_mapping = {int(c): class_names_v3[int(c)] if int(c) < len(class_names_v3) else str(c) for c in raw_classes}
-                    else:
-                        self._v3_classes = [str(c) for c in raw_classes]
-                        self._v3_class_mapping = {c: str(c) for c in raw_classes}
-
+                    self._v3_feature_names, self._v3_class_mapping = _flat_classifier_metadata(
+                        model, EXPECTED_FEATURES_V3, TARGET_CLASSES_V3
+                    )
+                    self._v3_model = model
+                    self._v3_classes = list(self._v3_class_mapping.values())
                     self._v3_n_estimators = getattr(model, "n_estimators", None)
-                    feature_names = getattr(model, "feature_names_in_", None)
-                    if feature_names is not None:
-                        self._v3_feature_names = list(feature_names)
-                    else:
-                        self._v3_feature_names = list(EXPECTED_FEATURES_V2)
 
                     self._v3_is_loaded = True
                     self._v3_load_error = None
@@ -508,44 +540,38 @@ class MLModelService:
                     self._v3_model = None
                     self._v3_is_loaded = False
 
-        self._v3_load_error = f"V3 model artifact not found in candidate paths: {MODEL_CANDIDATE_PATHS_V3}"
+        self._v3_load_error = "No usable flat V3 model artifact was found." if flat_only else "No usable V3 model artifact was found."
         logger.info(f"[ML_MODEL] {self._v3_load_error}")
         return False
 
-    def is_ready(self, version: Optional[str] = None) -> bool:
+    def is_ready(self, version: Optional[str] = None, *, flat_v3: bool = False) -> bool:
         norm_v = self._normalize_version(version)
         if norm_v == MODEL_VERSION_V3:
-            return self._v3_is_loaded and self._v3_model is not None
+            return self._v3_is_loaded and self._v3_model is not None and (not flat_v3 or not self._v3_is_hierarchical)
         if norm_v == MODEL_VERSION_V2:
             return self._v2_is_loaded and self._v2_model is not None
         return self._v1_is_loaded and self._v1_model is not None
 
     def _normalize_version(self, version: Optional[str]) -> str:
-        if not version:
-            return self._default_model_version
-        v_str = str(version).strip().lower()
-        if v_str in ("v3", "candidate_v3", "6class", MODEL_VERSION_V3.lower()):
-            return MODEL_VERSION_V3
-        if v_str in ("v2", "candidate_b", MODEL_VERSION_V2.lower()):
-            return MODEL_VERSION_V2
-        return MODEL_VERSION_V1
+        return MODEL_VERSION_ALIASES.get(str(version).strip().lower(), MODEL_VERSION_V1) if version else self._default_model_version
 
     def get_model_metadata(self, version: Optional[str] = None) -> Dict[str, Any]:
-        """
-        Returns metadata about the ML model service.
-        If version is 'v3' or 'v3_28feature_6class', returns V3 metadata.
-        If version is 'v2' or 'v2_28feature_candidate_b', returns V2 metadata.
-        Otherwise returns V1 metadata for 100% backward-compatibility with existing tests.
-        """
-        norm_v = self._normalize_version(version)
+        with self._load_lock:
+            return self._get_model_metadata(version)
+
+    def _get_model_metadata(self, version: Optional[str]) -> Dict[str, Any]:
+        norm_v = self._default_model_version if version is None else MODEL_VERSION_ALIASES.get(version.strip().lower())
+        if norm_v is None:
+            return {"is_loaded": False, "model_version": None, "error": "Unknown model version."}
 
         if norm_v == MODEL_VERSION_V3:
-            self._ensure_model_loaded(MODEL_VERSION_V3)
+            self._ensure_model_loaded(MODEL_VERSION_V3, flat_v3=version is not None)
             return {
                 "is_loaded": self._v3_is_loaded,
+                "observation_dependencies_ready": self._v3_is_loaded and context_registry_manager.is_ready,
                 "model_version": MODEL_VERSION_V3,
                 "model_path": self._v3_model_path,
-                "model_type": "HierarchicalRandomForestClassifier" if getattr(self, "_v3_is_hierarchical", False) else (type(self._v3_model).__name__ if self._v3_model else None),
+                "model_type": _model_type(self._v3_model),
                 "sklearn_version": self._sklearn_version,
                 "n_estimators": self._v3_n_estimators,
                 "classes": self._v3_classes,
@@ -559,6 +585,7 @@ class MLModelService:
             self._ensure_model_loaded(MODEL_VERSION_V2)
             return {
                 "is_loaded": self._v2_is_loaded,
+                "observation_dependencies_ready": self._v2_is_loaded and context_registry_manager.is_ready,
                 "model_version": MODEL_VERSION_V2,
                 "model_path": self._v2_model_path,
                 "model_type": type(self._v2_model).__name__ if self._v2_model else None,
@@ -813,142 +840,80 @@ class MLModelService:
         observation: Union[Dict[str, Any], List[float], np.ndarray],
         spatial_context: Optional[List[Dict[str, Any]]] = None,
         weather: Optional[Dict[str, Any]] = None,
-        model_version: Optional[str] = None
+        model_version: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """
-        Runs model inference on an observation dict or raw feature vector.
-        Explicit routing & fallback:
-          - 28 features $\to$ Candidate B V2 model
-          - 25 features $\to$ Legacy V1 production model
-          - If V2 requested but unavailable $\to$ gracefully falls back to V1 model.
-        """
-        # Determine target model version
-        norm_v = self._normalize_version(model_version)
-        fallback_used = False
+        """Keep the selected estimator and its metadata consistent during prediction."""
+        with self._load_lock:
+            return self._predict_observation(observation, spatial_context, weather, model_version)
 
-        # Direct raw feature vector input
-        if isinstance(observation, (list, tuple, np.ndarray)):
+    def _predict_observation(self, observation, spatial_context, weather, model_version):
+        requested_version = None
+        if model_version is not None:
+            requested_version = MODEL_VERSION_ALIASES.get(model_version.strip().lower())
+            if requested_version is None:
+                return _unavailable_prediction("Unknown model version.", None)
+
+        target_version = requested_version or self._default_model_version
+        raw_vector = isinstance(observation, (list, tuple, np.ndarray))
+        if raw_vector:
             vector = list(observation)
-            v_len = len(vector)
-            if v_len == 28:
-                target_version = MODEL_VERSION_V3 if norm_v == MODEL_VERSION_V3 else MODEL_VERSION_V2
-                expected_feats = self._v3_feature_names if target_version == MODEL_VERSION_V3 else self._v2_feature_names
-            elif v_len == 25:
-                target_version = MODEL_VERSION_V1
-                expected_feats = self._v1_feature_names
-            else:
-                return {
-                    "status": "unavailable",
-                    "reason": f"Invalid feature vector length: {v_len}. Must be exactly 25 or 28 features.",
-                    "predicted_class": None,
-                    "confidence": None,
-                    "probabilities": None,
-                    "features_used": None,
-                    "model_version": None
-                }
-            self._ensure_model_loaded(target_version)
-            features_dict = {f: v for f, v in zip(expected_feats, vector)}
-        else:
-            # Observation dictionary input
-            target_version = norm_v
-            # Ensure requested target model is loaded into memory on demand
-            self._ensure_model_loaded(target_version)
-
-            # If target V3 or V2 requested but not ready after load attempt, check fallback
-            if target_version == MODEL_VERSION_V3 and not self.is_ready(MODEL_VERSION_V3):
-                if self._ensure_model_loaded(MODEL_VERSION_V2):
-                    logger.warning("[ML_MODEL] V3 model requested but not loaded. Falling back to V2 model.")
+            if requested_version is None:
+                if len(vector) == 25:
+                    target_version = MODEL_VERSION_V1
+                elif len(vector) == 28 and target_version != MODEL_VERSION_V3:
                     target_version = MODEL_VERSION_V2
-                    fallback_used = True
-                elif self._ensure_model_loaded(MODEL_VERSION_V1):
-                    logger.warning("[ML_MODEL] V3 model requested but not loaded. Falling back to V1 production model.")
-                    target_version = MODEL_VERSION_V1
-                    fallback_used = True
-                else:
-                    return {
-                        "status": "unavailable",
-                        "reason": self._v3_load_error or "V3 ML model is not loaded",
-                        "predicted_class": None,
-                        "confidence": None,
-                        "probabilities": None,
-                        "features_used": None,
-                        "model_version": MODEL_VERSION_V3
-                    }
-            elif target_version == MODEL_VERSION_V2 and not self.is_ready(MODEL_VERSION_V2):
-                if self._ensure_model_loaded(MODEL_VERSION_V1):
-                    logger.warning("[ML_MODEL] V2 model requested but not loaded. Falling back to V1 production model.")
-                    target_version = MODEL_VERSION_V1
-                    fallback_used = True
-                else:
-                    return {
-                        "status": "unavailable",
-                        "reason": self._v2_load_error or "V2 ML model is not loaded",
-                        "predicted_class": None,
-                        "confidence": None,
-                        "probabilities": None,
-                        "features_used": None,
-                        "model_version": MODEL_VERSION_V2
-                    }
+                elif len(vector) != 28:
+                    return _unavailable_prediction(
+                        f"Invalid feature vector length: {len(vector)}. Must be exactly 25 or 28 features.", None
+                    )
+            expected_count = 25 if target_version == MODEL_VERSION_V1 else 28
+            if len(vector) != expected_count:
+                return _unavailable_prediction(
+                    f"{target_version} requires {expected_count} features.", requested_version
+                )
 
-            ver_arg = "v2" if target_version in (MODEL_VERSION_V2, MODEL_VERSION_V3) else "v1"
+        initial_version = target_version
+        choices = [initial_version]
+        if requested_version is None and not raw_vector:
+            if initial_version == MODEL_VERSION_V3:
+                choices.append(MODEL_VERSION_V2)
+            if initial_version in (MODEL_VERSION_V3, MODEL_VERSION_V2):
+                choices.append(MODEL_VERSION_V1)
+
+        for target_version in choices:
+            if self._ensure_model_loaded(target_version, flat_v3=requested_version == MODEL_VERSION_V3):
+                break
+        else:
+            label = "The requested flat V3 model" if requested_version == MODEL_VERSION_V3 else f"Model '{initial_version}'"
+            return _unavailable_prediction(f"{label} is unavailable.", requested_version)
+
+        if target_version == MODEL_VERSION_V3:
+            model, classes, feature_names = self._v3_model, self._v3_classes, self._v3_feature_names
+            schema_version = "28_features_v3"
+        elif target_version == MODEL_VERSION_V2:
+            model, classes, feature_names = self._v2_model, self._v2_classes, self._v2_feature_names
+            schema_version = "28_features_v2"
+        else:
+            model, classes, feature_names = self._v1_model, self._v1_classes, self._v1_feature_names
+            schema_version = "25_features_v1"
+
+        if raw_vector:
+            features_dict = dict(zip(feature_names, vector))
+        else:
             vector, features_dict, error_reason = self.extract_features(
                 observation=observation,
                 spatial_context=spatial_context,
                 weather=weather,
-                version=ver_arg
+                version=target_version,
             )
-
             if vector is None or error_reason is not None:
-                return {
-                    "status": "unavailable",
-                    "reason": error_reason,
-                    "predicted_class": None,
-                    "confidence": None,
-                    "probabilities": None,
-                    "features_used": features_dict,
-                    "model_version": target_version
-                }
+                return _unavailable_prediction(error_reason, requested_version, features_dict)
 
-        # Select model and metadata according to target version
-        if target_version == MODEL_VERSION_V3:
-            model = self._v3_model
-            classes = self._v3_classes
-            feature_names = self._v3_feature_names
-            schema_version = "28_features_v3"
-        elif target_version == MODEL_VERSION_V2:
-            model = self._v2_model
-            classes = self._v2_classes
-            feature_names = self._v2_feature_names
-            schema_version = "28_features_v2"
-        else:
-            model = self._v1_model
-            classes = self._v1_classes
-            feature_names = self._v1_feature_names
-            schema_version = "25_features_v1"
-
-        if model is None:
-            return {
-                "status": "unavailable",
-                "reason": f"Selected model '{target_version}' is not loaded",
-                "predicted_class": None,
-                "confidence": None,
-                "probabilities": None,
-                "features_used": features_dict,
-                "model_version": target_version
-            }
-
-        # Validate feature schema strictly before prediction
         is_valid, val_err = validate_feature_vector(vector, feature_names)
         if not is_valid:
-            return {
-                "status": "unavailable",
-                "reason": f"Feature schema validation failed: {val_err}",
-                "predicted_class": None,
-                "confidence": None,
-                "probabilities": None,
-                "features_used": features_dict,
-                "model_version": target_version
-            }
+            return _unavailable_prediction(
+                f"Feature schema validation failed: {val_err}", requested_version, features_dict
+            )
 
         try:
             if target_version == MODEL_VERSION_V3 and getattr(self, "_v3_is_hierarchical", False) and isinstance(model, dict):
@@ -1010,25 +975,19 @@ class MLModelService:
                 "confidence": confidence,
                 "probabilities": prob_dict,
                 "features_used": features_dict,
+                "requested_model_version": requested_version,
                 "model_version": target_version,
+                "model_type": _model_type(model),
                 "feature_schema_version": schema_version
             }
-            if fallback_used:
+            if target_version != initial_version:
                 response["fallback_used"] = True
-                response["fallback_reason"] = "V2 candidate model unavailable; served by V1 production model"
+                response["fallback_reason"] = f"{initial_version} unavailable; prediction served by {target_version}."
 
             return response
-        except Exception as e:
-            logger.error(f"[ML_MODEL] Inference execution exception: {e}")
-            return {
-                "status": "unavailable",
-                "reason": f"Inference execution failed: {str(e)}",
-                "predicted_class": None,
-                "confidence": None,
-                "probabilities": None,
-                "features_used": features_dict,
-                "model_version": target_version
-            }
+        except Exception:
+            logger.exception("[ML_MODEL] Inference execution failed for %s", target_version)
+            return _unavailable_prediction("Model inference failed.", requested_version, features_dict)
 
     def predict_event(
         self,

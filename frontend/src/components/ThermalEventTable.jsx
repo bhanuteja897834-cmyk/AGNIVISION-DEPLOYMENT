@@ -1,25 +1,13 @@
 import React, { useState, useMemo } from "react";
+import { mapCoordinates } from "../utils/geoMapView.js";
+import { observationAcquisitionLabels } from "../utils/temporalExplorer.js";
+import { readTemporalNumber } from "../utils/temporalExplorerView.js";
 
-function formatTime(value) {
-  if (value === null || value === undefined || value === "") return "N/A";
-  const s = String(value).trim().padStart(4, "0");
-  if (/^\d{4}$/.test(s)) {
-    return `${s.slice(0, 2)}:${s.slice(2, 4)} UTC`;
-  }
-  return String(value);
-}
+const measurementFormat = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 });
 
-function riskColor(level) {
-  switch (String(level || "").toLowerCase()) {
-    case "critical":
-      return "#dc2626";
-    case "high":
-      return "#ea580c";
-    case "moderate":
-      return "#d97706";
-    default:
-      return "#16a34a";
-  }
+function formatMeasurement(value, unit) {
+  const number = readTemporalNumber(value);
+  return number === null ? "Unavailable" : `${measurementFormat.format(number)} ${unit}`;
 }
 
 function riskClass(level) {
@@ -30,8 +18,10 @@ function riskClass(level) {
       return "high";
     case "moderate":
       return "moderate";
-    default:
+    case "low":
       return "low";
+    default:
+      return "unassessed";
   }
 }
 
@@ -91,13 +81,15 @@ export default function ThermalEventTable({
     <div className="dashboard-panel thermal-table-panel">
       <div className="panel-title-row">
         <div>
-          <h3>Recent Thermal Observations</h3>
+          <h3>Thermal observations</h3>
           <p className="panel-subtitle">
-            Individual satellite detections from NASA VIIRS NOAA-20 (No synthetic clustering applied)
+            Individual detections in the selected dataset
           </p>
         </div>
         <div className="table-filter-toolbar">
           <select
+            name="observation-state"
+            aria-label="Filter observations by state"
             value={filterState}
             onChange={(e) => {
               setFilterState(e.target.value);
@@ -114,6 +106,8 @@ export default function ThermalEventTable({
           </select>
 
           <select
+            name="observation-risk"
+            aria-label="Filter observations by risk"
             value={filterRisk}
             onChange={(e) => {
               setFilterRisk(e.target.value);
@@ -129,6 +123,8 @@ export default function ThermalEventTable({
           </select>
 
           <select
+            name="observation-domain"
+            aria-label="Filter observations by domain"
             value={filterDomain}
             onChange={(e) => {
               setFilterDomain(e.target.value);
@@ -145,7 +141,7 @@ export default function ThermalEventTable({
         </div>
       </div>
 
-      <div className="table-responsive">
+      <div className="table-responsive" role="region" aria-label="Thermal observation table" tabIndex={0}>
         <table className="observation-table">
           <thead>
             <tr>
@@ -172,10 +168,10 @@ export default function ThermalEventTable({
               paginatedFires.map((fire, idx) => {
                 const globalIndex = startIndex + idx + 1;
                 const isSelected = selectedFire === fire;
-                const lat = Number(fire?.latitude);
-                const lon = Number(fire?.longitude);
+                const coordinates = mapCoordinates(fire?.latitude, fire?.longitude);
+                const acquisition = observationAcquisitionLabels(fire);
                 const geo = fire?.geographic_validation;
-                const level = fire?.risk_level || "Low";
+                const level = fire?.risk_level || "Unassessed";
 
                 return (
                   <tr
@@ -190,8 +186,7 @@ export default function ThermalEventTable({
                     </td>
                     <td>
                       <span className="coord-text">
-                        {Number.isFinite(lat) ? lat.toFixed(4) : "—"},{" "}
-                        {Number.isFinite(lon) ? lon.toFixed(4) : "—"}
+                        {coordinates ? `${coordinates.lat.toFixed(4)}, ${coordinates.lon.toFixed(4)}` : "Unavailable"}
                       </span>
                     </td>
                     <td>
@@ -205,11 +200,10 @@ export default function ThermalEventTable({
                       </span>
                     </td>
                     <td>
-                      <strong>{fire?.frp ?? "—"}</strong>{" "}
-                      <span className="unit-label">MW</span>
+                      <strong>{formatMeasurement(fire?.frp, "MW")}</strong>
                     </td>
                     <td>
-                      <span>{fire?.bright_ti4 ?? fire?.brightness ?? "—"} K</span>
+                      <span>{formatMeasurement(fire?.bright_ti4 ?? fire?.brightness, "K")}</span>
                     </td>
                     <td>
                       <span className="conf-cell">
@@ -217,17 +211,14 @@ export default function ThermalEventTable({
                       </span>
                     </td>
                     <td>
-                      <span
-                        className={`risk-badge-cell ${riskClass(level)}`}
-                        style={{ color: riskColor(level) }}
-                      >
+                      <span className={`risk-badge-cell ${riskClass(level)}`}>
                         {level}{fire?.risk_score !== undefined && fire?.risk_score !== null ? ` (${fire.risk_score})` : ""}
                       </span>
                     </td>
                     <td>
                       <span className="time-cell">
-                        {fire?.acq_date || "N/A"}{" "}
-                        <small>{formatTime(fire?.acq_time)}</small>
+                        {acquisition.date}{" "}
+                        {acquisition.time !== "Unavailable" && <small>{acquisition.time}</small>}
                       </span>
                     </td>
                     <td>

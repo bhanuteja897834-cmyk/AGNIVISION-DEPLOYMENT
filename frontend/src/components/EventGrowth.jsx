@@ -242,7 +242,7 @@ export default function EventGrowth({ fires = [] }) {
       {/* 1. HEADER ROW */}
       <div className="growth-header-row">
         <div className="growth-header-title">
-          <h3>Event Growth</h3>
+          <h3>Observation Timeline</h3>
           <p className="panel-subtitle">
             Temporal distribution of thermal detections across the active NASA FIRMS query window
           </p>
@@ -255,6 +255,7 @@ export default function EventGrowth({ fires = [] }) {
               <span className="date-field-label">From:</span>
               <input
                 type="date"
+                name="growth-start"
                 value={effectiveFrom}
                 min={minDate}
                 max={maxDate}
@@ -267,6 +268,7 @@ export default function EventGrowth({ fires = [] }) {
               <span className="date-field-label">To:</span>
               <input
                 type="date"
+                name="growth-end"
                 value={effectiveTo}
                 min={minDate}
                 max={maxDate}
@@ -339,7 +341,7 @@ export default function EventGrowth({ fires = [] }) {
             width={containerWidth}
             height={chartHeight}
             className="growth-svg-chart"
-            aria-label="Event Growth Bar Chart"
+            aria-label="Observation Timeline Bar Chart"
           >
             <defs>
               <linearGradient id="growthBarGrad" x1="0" y1="0" x2="0" y2="1">
@@ -436,7 +438,7 @@ export default function EventGrowth({ fires = [] }) {
                     y={paddingTop}
                     width={slotWidth}
                     height={plotHeight}
-                    fill={isHovered ? "rgba(239, 246, 255, 0.6)" : "transparent"}
+                    fill={isHovered ? "var(--dash-raised)" : "transparent"}
                     rx={4}
                   />
 
@@ -447,7 +449,7 @@ export default function EventGrowth({ fires = [] }) {
                     textAnchor="middle"
                     fontSize="10"
                     fontWeight={hasCount ? "700" : "600"}
-                    fill={isPeak ? "#1d4ed8" : hasCount ? "#334155" : "#94a3b8"}
+                    className={hasCount ? "growth-count" : undefined}
                   >
                     {item.count}
                   </text>
@@ -539,7 +541,7 @@ export default function EventGrowth({ fires = [] }) {
       <div className="growth-integrity-notice">
         <span className="notice-icon">ℹ</span>
         <span>
-          <strong>Data integrity:</strong> Values represent discrete NASA FIRMS VIIRS satellite observation counts for each acquisition period within the current 10-day NRT query window. No synthetic observations, fabricated historical trends, or persistent event clusters are created.
+          Counts are grouped by acquisition date using the loaded observations. An empty bucket means none of the loaded records fall in that period.
         </span>
       </div>
     </div>

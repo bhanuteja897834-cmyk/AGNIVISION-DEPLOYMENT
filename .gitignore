@@ -30,7 +30,6 @@ Thumbs.db
 backend/data/ml_training_v2/
 backend/data/ml_training_v3/
 backend/data/new_dataset/*
-!backend/data/new_dataset/AGNIVISION_final_model.zip
 
 # Large FIRMS / historical datasets
 backend/data/india/
@@ -44,16 +43,39 @@ backend/data/agnivision.db
 /data/hotspots.db-shm
 /data/hotspots.db-journal
 
-# Existing large model ZIP
+# Private or unapproved release assets. Keep local copies outside the public source export.
+/backend/data/models/
+/backend/models/
+/backend/data/model/
+/backend/data/ml_context_registry.joblib
+/backend/data/osm_industrial_facilities.joblib
+/backend/data/india_states.geojson
+/backend/data/regional_lakes.geojson
+/backend/data/india_globe_mask.npz
+/backend/data/existing/firms_eastern_india_918.json
+/frontend/src/assets/indiaOverview.json
+/frontend/public/favicon.svg
 
-# Git LFS models
-# These are intentionally NOT ignored:
-# backend/data/models/*.joblib
+# Local review records
+/MODEL-DEPLOYMENT-PLAN.md
+/MODEL-STARTUP-ARCHITECTURE-REVIEW.md
+/RELEASE-CANDIDATE.md
 
-# Keep locally generated runtime data out of version control
+# Local databases, SQLite sidecars and backups
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.bak
+*.backup
+*.bkp
+
+# Private verification and runtime cache files
 /backend/verified_events.json
+/backend/verified-events-*.tmp
 /backend/asset_cache.json
-/backend/data/weather_cache.json
 /backend/geo_cache.json
-/backend/data/india/
-/persistent_data/
+/backend/data/weather_cache.json
+/backend/data/agnivision.db-*

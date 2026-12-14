@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from "react";
+import React, { useState, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import {
   MapContainer,
   TileLayer,
@@ -13,10 +13,19 @@ import "./EventEvaluation.css";
 import { useAuth } from "../auth/AuthProvider.jsx";
 import { getVerificationDetails, submitVerification, VerificationConflict } from "../api/protectedApi.js";
 
-import { fetchHistoricalData } from "../api/historicalBaseline.js";
+import DashboardIcon from "./DashboardIcon.jsx";
+import { normalizeTemporalEventId } from "../api/temporalExplorer.js";
+import { useTemporalHistory } from "../hooks/useTemporalExplorerData.js";
+import { mapCoordinates } from "../utils/geoMapView.js";
+import { formatObservationDate, formatObservationDateTime, formatObservationTime, observationTimestamp } from "../utils/temporalExplorer.js";
+import { readTemporalNumber } from "../utils/temporalExplorerView.js";
+import {
+  evaluationAssetCount, evaluationCentroid, evaluationComparison, evaluationMeasure,
+  evaluationSeries, evaluationUrls, isExactEvaluationPrediction, probabilityPercent, useEvaluationResource,
+} from "./eventEvaluationData.js";
 import BaselineUnavailable from "./BaselineUnavailable.js";
 
-const API_BASE = import.meta.env.VITE_API_BASE || "";
+const API_BASE = import.meta.env?.VITE_API_BASE || "";
 
 /* =========================================================
    UTILITIES & HELPERS
@@ -36,12 +45,6 @@ function haversineKm(lat1, lon1, lat2, lon2) {
   return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-function formatAcqTime(timeStr) {
-  if (timeStr == null || timeStr === "") return "00:00 UTC";
-  const s = String(timeStr).trim().padStart(4, "0");
-  return `${s.slice(0, 2)}:${s.slice(2, 4)} UTC`;
-}
-
 function formatShortDate(dateStr) {
   if (!dateStr) return "";
   const parts = String(dateStr).split("T")[0].split("-");
@@ -55,29 +58,14 @@ function formatShortDate(dateStr) {
   return dateStr;
 }
 
-function formatDateTimeLabel(obs) {
-  if (!obs) return "Unavailable";
-  return `${formatShortDate(obs.acq_date)} · ${formatAcqTime(obs.acq_time)}`;
+function formatDateTimeLabel(observation) {
+  return observation ? formatObservationDateTime(observationTimestamp(observation)) : "Unavailable";
 }
 
-function formatIsoDateTime(isoStr) {
-  if (!isoStr) return "Unavailable";
-  const s = String(isoStr).trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
-    return formatShortDate(s);
-  }
-  try {
-    const dt = new Date(s);
-    if (isNaN(dt.getTime())) return s;
-    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    const m = months[dt.getUTCMonth()];
-    const d = dt.getUTCDate();
-    const hh = String(dt.getUTCHours()).padStart(2, "0");
-    const mm = String(dt.getUTCMinutes()).padStart(2, "0");
-    return `${m} ${d}, ${dt.getUTCFullYear()} · ${hh}:${mm} UTC`;
-  } catch {
-    return s;
-  }
+function formatIsoDateTime(iso) {
+  if (typeof iso !== "string") return "Unavailable";
+  if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) return formatShortDate(iso);
+  return formatObservationDateTime(observationTimestamp({ acquisition_datetime: iso }));
 }
 
 function riskColor(level) {
@@ -105,182 +93,105 @@ function RecenterMap({ lat, lon, zoom = 12 }) {
   return null;
 }
 
-/* =========================================================
-   COMPACT PURE SVG TIME-SERIES CHARTS (REAL DATA ONLY)
-========================================================= */
-
-function CompactBrightnessChart({ observations }) {
-  const containerRef = useRef(null);
-  const [width, setWidth] = useState(380);
-
-  useEffect(() => {
-    if (!containerRef.current) return;
-    const observer = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        if (entry.contentRect.width > 50) setWidth(entry.contentRect.width);
-      }
-    });
-    observer.observe(containerRef.current);
-    return () => observer.disconnect();
-  }, []);
-
-  const height = 120;
-  const padLeft = 46;
-  const padRight = 16;
-  const padTop = 14;
-  const padBottom = 22;
-
-  const plotW = Math.max(60, width - padLeft - padRight);
-  const plotH = height - padTop - padBottom;
-
-  const dataPoints = useMemo(() => {
-    return observations
-      .map((o, idx) => {
-        const b = o.bright_ti4 != null ? Number(o.bright_ti4) : o.brightness != null ? Number(o.brightness) : null;
-        return { idx, val: b, obs: o };
-      })
-      .filter((d) => d.val != null && Number.isFinite(d.val));
-  }, [observations]);
-
-  if (dataPoints.length === 0) {
-    return <div className="chart-empty" style={{ padding: "20px", textAlign: "center", color: "#64748b", fontSize: "12px" }}>No brightness readings recorded.</div>;
-  }
-
-  const values = dataPoints.map((d) => d.val);
-  const minV = Math.floor(Math.min(...values) - 4);
-  const maxV = Math.ceil(Math.max(...values) + 4);
-  const range = maxV - minV || 1;
-
-  const avgVal = (values.reduce((a, b) => a + b, 0) / values.length).toFixed(1);
-  const avgY = padTop + plotH - ((Number(avgVal) - minV) / range) * plotH;
-
-  const points = dataPoints.map((d, i) => {
-    const x = dataPoints.length === 1 ? padLeft + plotW / 2 : padLeft + (i / (dataPoints.length - 1)) * plotW;
-    const y = padTop + plotH - ((d.val - minV) / range) * plotH;
-    return { ...d, x, y };
-  });
-
-  const pathD =
-    points.length > 1
-      ? points.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(" ")
-      : "";
-
+function EvaluationGauge({ title, unit, current, reference, deviation }) {
+  const geometry = evaluationComparison(current, reference, deviation, unit);
   return (
-    <div className="compact-chart-card" ref={containerRef}>
-      <div className="compact-chart-header">
-        <span>VIIRS $T_4$ (4µm) Radiance Trend</span>
-        <span className="compact-chart-avg">Mean: {avgVal} K</span>
+    <div className="anomaly-bar-card">
+      <div className="anomaly-bar-header">
+        <strong>{title}</strong>
+        <span>Event {evaluationMeasure(current, unit)} · Reference {evaluationMeasure(reference, unit)}</span>
       </div>
-      <svg width={width} height={height} className="compact-svg-chart">
-        {[minV, maxV].map((tick) => {
-          const y = padTop + plotH - ((tick - minV) / range) * plotH;
-          return (
-            <g key={`b-tick-${tick}`}>
-              <line x1={padLeft} y1={y} x2={padLeft + plotW} y2={y} stroke="#1e293b" strokeDasharray="2 2" />
-              <text x={padLeft - 6} y={y + 3.5} textAnchor="end" fill="#64748b" fontSize="9" fontFamily="monospace">
-                {tick}K
-              </text>
-            </g>
-          );
-        })}
-        {avgY >= padTop && avgY <= padTop + plotH && (
-          <line x1={padLeft} y1={avgY} x2={padLeft + plotW} y2={avgY} stroke="#eab308" strokeDasharray="3 3" strokeWidth="1" />
-        )}
-        {pathD && <path d={pathD} fill="none" stroke="#f59e0b" strokeWidth="1.8" />}
-        {points.map((p) => (
-          <circle key={`b-pt-${p.idx}`} cx={p.x} cy={p.y} r="3" fill="#f59e0b" stroke="#0f172a" strokeWidth="1">
-            <title>{`#${p.idx + 1} · ${formatDateTimeLabel(p.obs)}: ${p.val} K`}</title>
-          </circle>
-        ))}
-      </svg>
+      {geometry ? (
+        <>
+          <div className="anomaly-bar-track" aria-hidden="true">
+            <div className="gauge-track-inner">
+              {geometry.band && <div className="gauge-band-std"
+                style={{ left: geometry.band.from + "%", width: geometry.band.width + "%" }} />}
+              <div className="gauge-tick-baseline" style={{ left: geometry.reference + "%" }} />
+              <div className="gauge-marker-event" style={{ left: geometry.event + "%" }} />
+            </div>
+          </div>
+          <div className="anomaly-bar-footer">
+            {geometry.band && <span className="legend-item"><span className="legend-dot std-band" /> Reference mean ±1σ</span>}
+            <span className="legend-item">Reference mean line</span>
+            <span className="legend-item"><span className="legend-dot event-marker" /> Event mean</span>
+          </div>
+        </>
+      ) : <span className="eval-muted">Comparison unavailable without both measurements.</span>}
     </div>
   );
 }
 
-function CompactFrpChart({ observations }) {
-  const containerRef = useRef(null);
-  const [width, setWidth] = useState(380);
+function EvidenceStatus({ available, limited = false }) {
+  return <span className={"avail-pill " + (available ? "yes" : "no")}>
+    {available ? (limited ? "Limited coverage" : "Available") : "Unavailable"}
+  </span>;
+}
 
+/* =========================================================
+   COMPACT PURE SVG TIME-SERIES CHARTS (REAL DATA ONLY)
+========================================================= */
+
+function CompactThermalChart({ observations, metric }) {
+  const container = useRef(null);
+  const [width, setWidth] = useState(380);
+  const segments = useMemo(() => evaluationSeries(observations, metric), [observations, metric]);
+  const points = useMemo(() => segments.flat(), [segments]);
   useEffect(() => {
-    if (!containerRef.current) return;
-    const observer = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        if (entry.contentRect.width > 50) setWidth(entry.contentRect.width);
-      }
+    const element = container.current;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry.contentRect.width > 80) setWidth(Math.round(entry.contentRect.width));
     });
-    observer.observe(containerRef.current);
+    observer.observe(element);
     return () => observer.disconnect();
   }, []);
 
-  const height = 120;
-  const padLeft = 46;
-  const padRight = 16;
-  const padTop = 14;
-  const padBottom = 22;
-
-  const plotW = Math.max(60, width - padLeft - padRight);
-  const plotH = height - padTop - padBottom;
-
-  const dataPoints = useMemo(() => {
-    return observations
-      .map((o, idx) => {
-        const frpVal = o.frp != null && o.frp !== "" ? Number(o.frp) : null;
-        return { idx, val: frpVal, obs: o };
-      })
-      .filter((d) => d.val != null && Number.isFinite(d.val));
-  }, [observations]);
-
-  if (dataPoints.length === 0) {
-    return <div className="chart-empty" style={{ padding: "20px", textAlign: "center", color: "#64748b", fontSize: "12px" }}>No FRP values reported.</div>;
+  const brightness = metric === "brightness";
+  const title = brightness ? "VIIRS T4 brightness temperature" : "Fire radiative power";
+  const unit = brightness ? "K" : "MW";
+  const color = brightness ? "#e7a64b" : "#ef7b7a";
+  let min = Infinity, max = -Infinity, sum = 0;
+  for (const { value } of points) {
+    min = Math.min(min, value);
+    max = Math.max(max, value);
+    sum += value;
   }
-
-  const values = dataPoints.map((d) => d.val);
-  const minV = 0;
-  const maxV = Math.max(1, Math.ceil(Math.max(...values) * 1.15));
-  const range = maxV - minV || 1;
-
-  const avgVal = (values.reduce((a, b) => a + b, 0) / values.length).toFixed(2);
-  const avgY = padTop + plotH - ((Number(avgVal) - minV) / range) * plotH;
-
-  const points = dataPoints.map((d, i) => {
-    const x = dataPoints.length === 1 ? padLeft + plotW / 2 : padLeft + (i / (dataPoints.length - 1)) * plotW;
-    const y = padTop + plotH - ((d.val - minV) / range) * plotH;
-    return { ...d, x, y };
-  });
-
-  const pathD =
-    points.length > 1
-      ? points.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(" ")
-      : "";
+  const low = brightness ? Math.floor(min - 4) : Math.min(0, Math.floor(min));
+  const high = brightness ? Math.ceil(max + 4) : Math.max(1, Math.ceil(max * 1.15));
+  const mean = points.length ? (sum / points.length).toFixed(brightness ? 1 : 2) : null;
+  const plotWidth = width - 68;
+  const x = (index) => 52 + plotWidth * (observations.length <= 1 ? 0.5 : index / (observations.length - 1));
+  const y = (value) => 96 - (value - low) / (high - low) * 80;
 
   return (
-    <div className="compact-chart-card" ref={containerRef}>
-      <div className="compact-chart-header">
-        <span>Fire Radiative Power (MW)</span>
-        <span className="compact-chart-avg">Mean: {avgVal} MW</span>
+    <div className="compact-chart-card" ref={container}>
+      <div className="compact-chart-header"><strong>{title}</strong>
+        {mean !== null && <span className="compact-chart-avg">Mean {mean} {unit}</span>}
       </div>
-      <svg width={width} height={height} className="compact-svg-chart">
-        {[0, maxV].map((tick) => {
-          const y = padTop + plotH - ((tick - minV) / range) * plotH;
-          return (
-            <g key={`frp-tick-${tick}`}>
-              <line x1={padLeft} y1={y} x2={padLeft + plotW} y2={y} stroke="#1e293b" strokeDasharray="2 2" />
-              <text x={padLeft - 6} y={y + 3.5} textAnchor="end" fill="#64748b" fontSize="9" fontFamily="monospace">
-                {tick}M
-              </text>
-            </g>
-          );
-        })}
-        {avgY >= padTop && avgY <= padTop + plotH && (
-          <line x1={padLeft} y1={avgY} x2={padLeft + plotW} y2={avgY} stroke="#ef4444" strokeDasharray="3 3" strokeWidth="1" />
-        )}
-        {pathD && <path d={pathD} fill="none" stroke="#ef4444" strokeWidth="1.8" />}
-        {points.map((p) => (
-          <circle key={`frp-pt-${p.idx}`} cx={p.x} cy={p.y} r="3" fill="#ef4444" stroke="#0f172a" strokeWidth="1">
-            <title>{`#${p.idx + 1} · ${formatDateTimeLabel(p.obs)}: ${p.val} MW`}</title>
-          </circle>
-        ))}
-      </svg>
+      {points.length ? (
+        <>
+          <svg viewBox={"0 0 " + width + " 112"} width="100%" className="compact-svg-chart"
+            role="img" aria-label={title + " by observation sequence in " + unit}>
+            {[low, high].map((tick) => (
+              <g key={tick}>
+                <line x1={52} y1={y(tick)} x2={width - 16} y2={y(tick)} stroke="var(--eval-line)" strokeDasharray="2 2" />
+                <text x={45} y={y(tick) + 3} fill="var(--eval-muted)" fontSize="10" textAnchor="end">{tick} {unit}</text>
+              </g>
+            ))}
+            <line x1={52} y1={y(Number(mean))} x2={width - 16} y2={y(Number(mean))} stroke={color} strokeDasharray="4 4" />
+            {segments.filter((segment) => segment.length > 1).map((segment) => (
+              <polyline key={segment[0].index} points={segment.map(({ index, value }) => x(index) + "," + y(value)).join(" ")}
+                fill="none" stroke={color} strokeWidth="1.5" />
+            ))}
+            {points.map(({ index, observation, value }) => (
+              <circle key={index} cx={x(index)} cy={y(value)} r={3} fill={color}>
+                <title>{"Observation " + (index + 1) + " · " + formatDateTimeLabel(observation) + " · " + value + " " + unit}</title>
+              </circle>
+            ))}
+          </svg>
+          <p className="eval-muted">Observation sequence · Gaps indicate missing measurements.</p>
+        </>
+      ) : <p className="eval-muted">No measurements reported.</p>}
     </div>
   );
 }
@@ -294,6 +205,7 @@ export default function EventEvaluation({
   dataMode = "india",
   onSelectEvent,
   onOpenTemporal,
+  onOpenBaseline,
   verifiedEvents = [],
   onRefreshVerified
 }) {
@@ -318,40 +230,19 @@ export default function EventEvaluation({
     prevPage: prevEventCatalogPage,
     hasNext: hasNextEventPage,
     hasPrev: hasPrevEventPage,
-    jumpToEvent
+    error: catalogError,
+    refetch: retryCatalog
   } = usePaginatedEvents({ dataMode, pageSize: 50 });
 
-  const [selectedEventId, setSelectedEventId] = useState(initialEventId);
-  const prevInitialIdRef = useRef(initialEventId);
-
+  const selectedEventId = normalizeTemporalEventId(initialEventId);
   useEffect(() => {
-    if (initialEventId && initialEventId !== prevInitialIdRef.current) {
-      prevInitialIdRef.current = initialEventId;
-      setSelectedEventId(initialEventId);
-    }
-  }, [initialEventId]);
-
-  useEffect(() => {
-    const handleSelectEvent = (e) => {
-      if (e?.detail) {
-        setSelectedEventId(e.detail);
-        if (typeof onSelectEvent === "function") {
-          onSelectEvent(e.detail);
-        }
-      }
+    const handleSelectEvent = (event) => {
+      const id = normalizeTemporalEventId(event.detail);
+      if (id) onSelectEvent?.(id);
     };
     window.addEventListener("agnivision-select-event", handleSelectEvent);
     return () => window.removeEventListener("agnivision-select-event", handleSelectEvent);
   }, [onSelectEvent]);
-
-  const [historyData, setHistoryData] = useState(null);
-  const [loadingHistory, setLoadingHistory] = useState(true);
-  const [historyError, setHistoryError] = useState(null);
-
-  // OSM Assets context
-  const [assets, setAssets] = useState(null);
-  const [loadingAssets, setLoadingAssets] = useState(false);
-  const [assetError, setAssetError] = useState(false);
 
   // Map Basemap layer
   const [mapBaseLayer, setMapBaseLayer] = useState("satellite"); // "standard" | "satellite"
@@ -363,277 +254,67 @@ export default function EventEvaluation({
   const [verifSuccessMsg, setVerifSuccessMsg] = useState("");
   const [verifErrorMsg, setVerifErrorMsg] = useState("");
   const [showConfirmModal, setShowConfirmModal] = useState(false);
+  const confirmDialog = useRef(null);
+  useEffect(() => {
+    const dialog = confirmDialog.current;
+    if (showConfirmModal === selectedEventId && dialog && !dialog.open) dialog.showModal();
+    return () => { if (dialog?.open) dialog.close(); };
+  }, [showConfirmModal, selectedEventId]);
 
   const [jumpInput, setJumpInput] = useState("");
 
-  const handleJumpToEventSubmit = async (e) => {
-    e.preventDefault();
-    if (!jumpInput.trim()) return;
-    const targetId = jumpInput.trim().toUpperCase();
-    await jumpToEvent(targetId);
-    setSelectedEventId(targetId);
-    if (typeof onSelectEvent === "function") {
-      onSelectEvent(targetId);
+  function handleJumpToEventSubmit(event) {
+    event.preventDefault();
+    const id = normalizeTemporalEventId(jumpInput);
+    if (!id) return;
+    const sequence = /^EVT-(\d+)$/.exec(id);
+    if (sequence && !eventsList.some((item) => item.event_id === id)) {
+      goToEventCatalogPage(Math.ceil(Number(sequence[1]) / 50));
     }
+    onSelectEvent?.(id);
     setJumpInput("");
-  };
+  }
 
-  // 2. Fetch event history for selectedEventId
-  useEffect(() => {
-    let active = true;
-    async function fetchEventHistory() {
-      if (!selectedEventId) return;
-      try {
-        setLoadingHistory(true);
-        setHistoryError(null);
-        const res = await fetch(`${API_BASE}/events/${selectedEventId}/history?mode=${dataMode}`);
-        if (!res.ok) {
-          if (res.status === 404) throw new Error(`Persistent thermal event '${selectedEventId}' not found.`);
-          throw new Error(`Failed to load event history (HTTP ${res.status})`);
-        }
-        const data = await res.json();
-        if (active) {
-          setHistoryData(data);
-          setVerifSuccessMsg("");
-          setVerifErrorMsg("");
-        }
-      } catch (err) {
-        if (active) setHistoryError(err.message || "Failed to load event history");
-      } finally {
-        if (active) setLoadingHistory(false);
-      }
-    }
-    fetchEventHistory();
-    return () => {
-      active = false;
-    };
-  }, [selectedEventId, dataMode]);
-
-  // 3. Fetch Historical Baseline Summary (Step 5)
-  const [baselineSummary, setBaselineSummary] = useState(null);
-  const [loadingBaseline, setLoadingBaseline] = useState(true);
-  const [baselineError, setBaselineError] = useState(null);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    const { signal } = controller;
-    setLoadingBaseline(true);
-    setBaselineError(null);
-    setBaselineSummary(null);
-    fetchHistoricalData(`${API_BASE}/historical-baseline/summary?mode=${encodeURIComponent(dataMode)}`, "summary", { signal })
-      .then(data => { if (!signal.aborted) setBaselineSummary(data); })
-      .catch(err => { if (!signal.aborted) setBaselineError(err.message); })
-      .finally(() => { if (!signal.aborted) setLoadingBaseline(false); });
-    return () => controller.abort();
-  }, [dataMode]);
-
-  // 4. Fetch Event Anomaly Analysis vs Historical Baseline (Step 6)
-  const [anomalyData, setAnomalyData] = useState(null);
-  const [loadingAnomaly, setLoadingAnomaly] = useState(false);
-  const [anomalyError, setAnomalyError] = useState(null);
-
-  useEffect(() => {
-    if (!selectedEventId) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    setLoadingAnomaly(true);
-    setAnomalyError(null);
-    setAnomalyData(null);
-    const url = `${API_BASE}/events/${encodeURIComponent(selectedEventId)}/anomaly?mode=${encodeURIComponent(dataMode)}`;
-    fetchHistoricalData(url, "anomaly", { signal })
-      .then(data => { if (!signal.aborted) setAnomalyData(data); })
-      .catch(err => { if (!signal.aborted) setAnomalyError(err.message); })
-      .finally(() => { if (!signal.aborted) setLoadingAnomaly(false); });
-    return () => controller.abort();
-  }, [selectedEventId, dataMode]);
-
-  // 5. Fetch Evidence Profile & Fusion (Step 7)
-  const [evidenceData, setEvidenceData] = useState(null);
-  const [loadingEvidence, setLoadingEvidence] = useState(false);
-  const [evidenceError, setEvidenceError] = useState(null);
-
-  useEffect(() => {
-    let active = true;
-    async function fetchEvidence() {
-      if (!selectedEventId) return;
-      try {
-        setLoadingEvidence(true);
-        setEvidenceError(null);
-        const res = await fetch(`${API_BASE}/events/${selectedEventId}/evidence?mode=${dataMode}`);
-        if (!res.ok) {
-          if (res.status === 404) throw new Error(`Evidence profile for '${selectedEventId}' not found.`);
-          throw new Error(`Failed to load evidence profile (HTTP ${res.status})`);
-        }
-        const data = await res.json();
-        if (active) {
-          setEvidenceData(data);
-        }
-      } catch (err) {
-        if (active) {
-          setEvidenceError(err.message || "Failed to load evidence profile");
-          setEvidenceData(null);
-        }
-      } finally {
-        if (active) setLoadingEvidence(false);
-      }
-    }
-    fetchEvidence();
-    return () => {
-      active = false;
-    };
-  }, [selectedEventId, dataMode]);
-
-  // 6. Fetch Rule-Based Classification (Step 8)
-  const [classificationData, setClassificationData] = useState(null);
-  const [loadingClassification, setLoadingClassification] = useState(false);
-  const [classificationError, setClassificationError] = useState(null);
-
-  useEffect(() => {
-    let active = true;
-    async function fetchClassification() {
-      if (!selectedEventId) return;
-      try {
-        setLoadingClassification(true);
-        setClassificationError(null);
-        const res = await fetch(`${API_BASE}/events/${selectedEventId}/classification?mode=${dataMode}`);
-        if (!res.ok) {
-          if (res.status === 404) throw new Error(`Classification for '${selectedEventId}' not found.`);
-          throw new Error(`Failed to load classification (HTTP ${res.status})`);
-        }
-        const data = await res.json();
-        if (active) {
-          setClassificationData(data);
-        }
-      } catch (err) {
-        if (active) {
-          setClassificationError(err.message || "Failed to load classification");
-          setClassificationData(null);
-        }
-      } finally {
-        if (active) setLoadingClassification(false);
-      }
-    }
-    fetchClassification();
-    return () => {
-      active = false;
-    };
-  }, [selectedEventId, dataMode]);
-
-  // 7. Fetch AI Event Assessment & ML Classification (Steps 2 & 3)
-  const [assessmentData, setAssessmentData] = useState(null);
-  const [loadingAssessment, setLoadingAssessment] = useState(false);
-  const [assessmentError, setAssessmentError] = useState(null);
-
-  useEffect(() => {
-    let active = true;
-    async function fetchAssessment() {
-      if (!selectedEventId) return;
-      try {
-        setLoadingAssessment(true);
-        setAssessmentError(null);
-        const res = await fetch(`${API_BASE}/events/${selectedEventId}/assessment?mode=${dataMode}`);
-        if (!res.ok) {
-          if (res.status === 404) throw new Error(`Assessment for '${selectedEventId}' not found.`);
-          throw new Error(`Failed to load assessment (HTTP ${res.status})`);
-        }
-        const data = await res.json();
-        if (active) {
-          if (data.status === "unavailable") {
-            setAssessmentError(data.reason || "Assessment unavailable.");
-            setAssessmentData(null);
-          } else {
-            setAssessmentData(data);
-          }
-        }
-      } catch (err) {
-        if (active) {
-          setAssessmentError(err.message || "Assessment unavailable");
-          setAssessmentData(null);
-        }
-      } finally {
-        if (active) setLoadingAssessment(false);
-      }
-    }
-    fetchAssessment();
-    return () => {
-      active = false;
-    };
-  }, [selectedEventId, dataMode]);
-
-  // 7b. Fetch Trained Random Forest ML Prediction directly (Step 2 ML endpoint)
   const [selectedMlVersion, setSelectedMlVersion] = useState("v2");
-  const [mlPredictionData, setMlPredictionData] = useState(null);
-  const [loadingMlPrediction, setLoadingMlPrediction] = useState(false);
-  const [mlPredictionError, setMlPredictionError] = useState(null);
   const [showMlFeatures, setShowMlFeatures] = useState(false);
+  const history = useTemporalHistory(dataMode, selectedEventId);
+  const historyData = history.data ?? null;
+  const loadingHistory = history.status === "loading";
+  const historyError = {
+    "not-found": "No event with this ID was found in the selected dataset.",
+    "http-error": "Event history request failed (HTTP " + history.httpStatus + ").",
+    "invalid-response": "The service returned invalid history for this event.",
+    "network-error": "Could not connect to the event history service.",
+  }[history.status];
+  const urls = evaluationUrls(API_BASE, selectedEventId, dataMode, selectedMlVersion);
+  const { data: baselineSummary, loading: loadingBaseline, error: baselineError, retry: retryBaseline } =
+    useEvaluationResource(urls.baseline, "baseline");
+  const { data: anomalyData, loading: loadingAnomaly, error: anomalyError, retry: retryAnomaly } =
+    useEvaluationResource(urls.anomaly, "anomaly", selectedEventId);
+  const { data: evidenceData, loading: loadingEvidence, error: evidenceError, retry: retryEvidence } =
+    useEvaluationResource(urls.evidence, "evidence", selectedEventId);
+  const { data: classificationData, loading: loadingClassification, error: classificationError, retry: retryClassification } =
+    useEvaluationResource(urls.classification, "classification", selectedEventId);
+  const { data: assessmentData, loading: loadingAssessment, error: assessmentError, retry: retryAssessment } =
+    useEvaluationResource(urls.assessment, "assessment", selectedEventId);
+  const { data: mlPredictionData, loading: loadingMlPrediction, error: mlPredictionError, retry: retryPrediction } =
+    useEvaluationResource(urls.prediction, "prediction", selectedEventId, selectedMlVersion);
 
-  useEffect(() => {
-    let active = true;
-    async function fetchMlPrediction() {
-      if (!selectedEventId) return;
-      try {
-        setLoadingMlPrediction(true);
-        setMlPredictionError(null);
-        setMlPredictionData(null);
-        // Request selected ML model version (v2 or v3)
-        const res = await fetch(`${API_BASE}/ml/predict?event_id=${selectedEventId}&mode=${dataMode}&model_version=${selectedMlVersion}`);
-        if (!res.ok) {
-          if (res.status === 404) throw new Error(`ML prediction for '${selectedEventId}' not found.`);
-          throw new Error(`Failed to load ML prediction (HTTP ${res.status})`);
-        }
-        const data = await res.json();
-        if (active) {
-          setMlPredictionData(data);
-        }
-      } catch (err) {
-        if (active) {
-          setMlPredictionError(err.message || "ML prediction unavailable");
-          setMlPredictionData(null);
-        }
-      } finally {
-        if (active) setLoadingMlPrediction(false);
-      }
-    }
-    fetchMlPrediction();
-    return () => {
-      active = false;
-    };
-  }, [selectedEventId, dataMode, selectedMlVersion]);
-
-  // Unified ML inference values from /ml/predict or event history fallback
-  // For V3, do NOT fall back to assessmentData (which is strictly 4-class V2)
-  const isV3Selected = selectedMlVersion === "v3";
-  const mlSource = mlPredictionData || (isV3Selected ? historyData?.ml_prediction_v3 : historyData?.ml_prediction_v2) || null;
-  const mlClass =
-    mlSource?.predicted_class ||
-    (!isV3Selected ? (assessmentData?.ml_class || assessmentData?.evidence?.ml_inference?.predicted_class) : null) ||
-    null;
-
-  const mlConfidence =
-    mlSource?.confidence != null
-      ? mlSource.confidence
-      : !isV3Selected
-      ? (assessmentData?.ml_confidence != null
-          ? assessmentData.ml_confidence
-          : assessmentData?.evidence?.ml_inference?.confidence != null
-          ? assessmentData.evidence.ml_inference.confidence
-          : null)
-      : null;
-
-  const mlProbabilities =
-    mlSource?.probabilities ||
-    (!isV3Selected ? assessmentData?.evidence?.ml_inference?.probabilities : null) ||
-    null;
-
-  const mlFeaturesUsed =
-    mlSource?.features_used ||
-    (!isV3Selected ? assessmentData?.evidence?.ml_inference?.features_used : null) ||
-    null;
-
-  const mlModelVersion = mlSource?.model_version || (isV3Selected ? "v3_28feature_6class" : "v2_28feature_candidate_b");
+  const isV3Model = selectedMlVersion === "v3";
+  const historyPrediction = isV3Model ? historyData?.ml_prediction_v3 : historyData?.ml_prediction_v2;
+  const exactPrediction = isExactEvaluationPrediction(mlPredictionData, selectedMlVersion);
+  const mlSource = exactPrediction ? mlPredictionData :
+    !mlPredictionError && isExactEvaluationPrediction(historyPrediction, selectedMlVersion) ? historyPrediction : null;
+  const modelStatus = exactPrediction
+    ? "Model artifact available. Inference returned a prediction for this event."
+    : loadingMlPrediction
+      ? "Checking inference. Model artifact availability unconfirmed."
+      : "Requested model unavailable for this event. Model artifact availability unconfirmed.";
+  const mlClass = mlSource?.predicted_class ?? null;
+  const mlConfidence = mlSource?.confidence ?? null;
+  const mlProbabilities = mlSource?.probabilities ?? null;
+  const mlFeaturesUsed = mlSource?.features_used ?? null;
   const featureCount = mlFeaturesUsed ? Object.keys(mlFeaturesUsed).length : 28;
-  const isV3Model = isV3Selected || mlModelVersion.toLowerCase().includes("v3");
-  const isV2Model = !isV3Model && (mlModelVersion.toLowerCase().includes("v2") || featureCount >= 28);
 
   const CANONICAL_CLASSES_V2 = ["AGRICULTURAL_FIRE", "FOREST_FIRE", "GAS_FLARE", "INDUSTRIAL_FIRE"];
   const CANONICAL_CLASSES_V3 = ["AGRICULTURAL_FIRE", "FOREST_FIRE", "GAS_FLARE", "INDUSTRIAL_FIRE", "OTHER_THERMAL_EVENT", "UNKNOWN"];
@@ -656,119 +337,46 @@ export default function EventEvaluation({
 
   // Derived event fields
   const eventMeta = historyData || {};
-  const realCentroid = useMemo(() => {
-    const c = historyData?.spatial_summary?.centroid || historyData?.centroid;
-    if (!c || c.latitude == null || c.longitude == null) return null;
-    const lat = Number(c.latitude);
-    const lon = Number(c.longitude);
-    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
-    // Guard against placeholder fallback coordinates (23.5, 85.5)
-    if (lat === 23.5 && lon === 85.5) return null;
-    return { latitude: lat, longitude: lon };
-  }, [historyData]);
-
-  const centroid = useMemo(() => {
-    return realCentroid || { latitude: 23.5, longitude: 85.5 };
-  }, [realCentroid]);
+  const centroid = useMemo(() => evaluationCentroid(historyData), [historyData]);
+  const [tileFailure, setTileFailure] = useState(false);
+  const assetUrl = centroid ? API_BASE + "/assets?" + new URLSearchParams({
+    lat: String(centroid.lat), lon: String(centroid.lon), radius: "5000",
+  }) : null;
+  const { data: assets, loading: loadingAssets, error: assetError, retry: retryAssets } =
+    useEvaluationResource(assetUrl, "assets");
+  const confidence = probabilityPercent(mlConfidence);
 
   const observations = useMemo(() => {
     return Array.isArray(historyData?.observations) ? historyData.observations : [];
   }, [historyData]);
 
+  const mappedObservations = useMemo(() => observations.flatMap((observation, index) => {
+    const point = mapCoordinates(observation.latitude, observation.longitude);
+    return point ? [{ observation, index, point }] : [];
+  }), [observations]);
+  const mapCenter = centroid ?? mappedObservations[0]?.point;
+  const centroidLabel = centroid ? centroid.lat.toFixed(5) + "°, " + centroid.lon.toFixed(5) + "°" : "Unavailable";
   const spatialExtent = eventMeta.spatial_summary || {};
-  const minLat = spatialExtent.min_latitude != null ? Number(spatialExtent.min_latitude) : null;
-  const maxLat = spatialExtent.max_latitude != null ? Number(spatialExtent.max_latitude) : null;
-  const minLon = spatialExtent.min_longitude != null ? Number(spatialExtent.min_longitude) : null;
-  const maxLon = spatialExtent.max_longitude != null ? Number(spatialExtent.max_longitude) : null;
+  const minLat = readTemporalNumber(spatialExtent.min_latitude);
+  const maxLat = readTemporalNumber(spatialExtent.max_latitude);
+  const minLon = readTemporalNumber(spatialExtent.min_longitude);
+  const maxLon = readTemporalNumber(spatialExtent.max_longitude);
 
   const hasBoundingBox =
     minLat != null &&
     maxLat != null &&
     minLon != null &&
     maxLon != null &&
+    minLat <= maxLat && minLon <= maxLon &&
+    Boolean(mapCoordinates(minLat, minLon) && mapCoordinates(maxLat, maxLon)) &&
     (maxLat !== minLat || maxLon !== minLon);
 
-  // 3. Fetch OSM Facility context for centroid
-  useEffect(() => {
-    let active = true;
-    let pollTimer = null;
-    let attemptCount = 0;
-    const MAX_ATTEMPTS = 8;
-    const POLL_INTERVAL_MS = 2500;
-
-    // Guard: wait until historyData provides a real centroid and never use fallback (23.5, 85.5)
-    if (!realCentroid || realCentroid.latitude == null || realCentroid.longitude == null) {
-      setAssets(null);
-      setLoadingAssets(false);
-      setAssetError(false);
-      return;
-    }
-
-    setAssets(null);
-    setLoadingAssets(true);
-    setAssetError(false);
-
-    async function executeFetch() {
-      if (!active) return;
-      try {
-        const res = await fetch(
-          `${API_BASE}/assets?lat=${realCentroid.latitude}&lon=${realCentroid.longitude}&radius=5000`
-        );
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-
-        if (!active) return;
-
-        // If backend is still fetching in background, do NOT store temporary 0s as completed data
-        if (data.status === "loading" && !data.cached) {
-          attemptCount += 1;
-          if (attemptCount < MAX_ATTEMPTS) {
-            // Keep loadingAssets === true and schedule another request after 2500ms
-            pollTimer = setTimeout(executeFetch, POLL_INTERVAL_MS);
-          } else {
-            // All polling attempts exhausted
-            setLoadingAssets(false);
-            setAssetError(true);
-          }
-        } else {
-          // Ready: cached === true or status !== "loading"
-          setAssets(data);
-          setLoadingAssets(false);
-        }
-      } catch (err) {
-        console.warn("Failed to load OSM assets:", err);
-        if (active) {
-          attemptCount += 1;
-          if (attemptCount < MAX_ATTEMPTS) {
-            pollTimer = setTimeout(executeFetch, POLL_INTERVAL_MS);
-          } else {
-            setLoadingAssets(false);
-            setAssetError(true);
-          }
-        }
-      }
-    }
-
-    executeFetch();
-
-    return () => {
-      active = false;
-      if (pollTimer) {
-        clearTimeout(pollTimer);
-        pollTimer = null;
-      }
-    };
-  }, [realCentroid?.latitude, realCentroid?.longitude]);
-
-  // Geographic validation attributes (strict and un-inferred)
-  const geoDomain = eventMeta.geographic_validation?.domain || eventMeta.geographic_domain || "LAND";
+  const geoDomain = eventMeta.geographic_validation?.domain || eventMeta.geographic_domain || "Unavailable";
   const geoState = eventMeta.geographic_validation?.state || eventMeta.state || "Unavailable";
   const geoDistrict = eventMeta.geographic_validation?.district || "Unavailable";
   const geoCity = eventMeta.geographic_validation?.city || "Unavailable";
-  const geoSource =
-    eventMeta.geographic_validation?.source ||
-    "NOAA GLOBE 1km Land Mask / Natural Earth";
-  const geoStatus = eventMeta.geographic_validation?.status || "Validated";
+  const geoSource = eventMeta.geographic_validation?.source || "Not reported";
+  const geoStatus = eventMeta.geographic_validation?.status || "Not reported";
 
   // Temporal summary & consecutive pass dynamics
   const temporalSummary = eventMeta.temporal_summary || {};
@@ -778,28 +386,18 @@ export default function EventEvaluation({
   // Check if this event already has a human verification record
   const existingVerification = useMemo(() => {
     if (!Array.isArray(verifiedEvents) || !selectedEventId) return null;
-    return verifiedEvents.find((v) => {
-      const vEid = v?.event_id;
-      if (vEid) {
-        return Boolean(selectedEventId && vEid.toUpperCase() === selectedEventId.toUpperCase());
-      }
-      const lat = v?.event?.latitude;
-      const lon = v?.event?.longitude;
-      const cLat = Number(centroid?.latitude);
-      const cLon = Number(centroid?.longitude);
-      return (
-        Number.isFinite(lat) &&
-        Number.isFinite(lon) &&
-        Number.isFinite(cLat) &&
-        Number.isFinite(cLon) &&
-        Math.abs(lat - cLat) < 0.01 &&
-        Math.abs(lon - cLon) < 0.01
-      );
-    });
-  }, [verifiedEvents, centroid, selectedEventId]);
+    return verifiedEvents.find((record) => normalizeTemporalEventId(record?.event_id) === selectedEventId);
+  }, [verifiedEvents, selectedEventId]);
 
-  const editing = editTarget?.eventId === selectedEventId && editTarget?.subject === subject &&
+  const editing = editTarget?.eventId === selectedEventId && editTarget?.mode === dataMode && editTarget?.subject === subject &&
     !verifyBlock && !readBlock;
+  const reviewScope = useMemo(() => ({ selectedEventId, dataMode, subject, verifyBlock, readBlock }),
+    [selectedEventId, dataMode, subject, verifyBlock, readBlock]);
+  const visibleReview = useRef(null);
+  useLayoutEffect(() => {
+    visibleReview.current = reviewScope;
+    return () => { visibleReview.current = null; };
+  }, [reviewScope]);
 
   useEffect(() => {
     setEditTarget(null);
@@ -829,7 +427,7 @@ export default function EventEvaluation({
       }
       setAnalystNotes(details.notes);
       setSelectedLabel(details.label);
-      setEditTarget({ eventId: selectedEventId, subject, revision: details.revision });
+      setEditTarget({ eventId: selectedEventId, mode: dataMode, subject, revision: details.revision });
       setVerificationConflict(false);
     } catch (error) {
       if (!controller.signal.aborted) setVerifErrorMsg(error.message || "Could not load the saved verification.");
@@ -847,14 +445,14 @@ export default function EventEvaluation({
 
   // Nearest facility computation from assets
   const nearestFacility = useMemo(() => {
-    if (!assets || !Array.isArray(assets.assets) || assets.assets.length === 0) return null;
+    if (!centroid || !assets || !Array.isArray(assets.assets) || assets.assets.length === 0) return null;
     let closest = null;
     let minD = Infinity;
     for (const a of assets.assets) {
-      const alat = Number(a.latitude ?? a.lat);
-      const alon = Number(a.longitude ?? a.lon);
-      if (Number.isFinite(alat) && Number.isFinite(alon)) {
-        const d = haversineKm(Number(centroid.latitude), Number(centroid.longitude), alat, alon);
+      const point = mapCoordinates(a.latitude ?? a.lat, a.longitude ?? a.lon);
+      if (point) {
+        const { lat: alat, lon: alon } = point;
+        const d = haversineKm(centroid.lat, centroid.lon, alat, alon);
         if (d < minD) {
           minD = d;
           closest = { ...a, distanceKm: d.toFixed(2), lat: alat, lon: alon };
@@ -867,7 +465,7 @@ export default function EventEvaluation({
   // Handle Human Verification initiation (triggers confirmation)
   function handleVerifySubmit(e) {
     e.preventDefault();
-    if (verifyBlock || verificationConflict || (existingVerification && !editing)) return;
+    if (verifyBlock || !centroid || verificationConflict || (existingVerification && !editing)) return;
     setVerifSuccessMsg("");
     setVerifErrorMsg("");
     setShowConfirmModal(selectedEventId);
@@ -875,7 +473,7 @@ export default function EventEvaluation({
 
   // Execute confirmed verification submission
   async function executeVerifySubmit() {
-    if (verifyBlock || verificationConflict || submittingVerif ||
+    if (verifyBlock || !centroid || verificationConflict || submittingVerif ||
         showConfirmModal !== selectedEventId || (existingVerification && !editing)) return;
     try {
       setSubmittingVerif(true);
@@ -889,8 +487,8 @@ export default function EventEvaluation({
         notes: analystNotes.trim(),
         system_classification_at_review: classificationData?.classification || "UNKNOWN",
         source_context: "AGNIVISION Event Evaluation Station",
-        latitude: Number(centroid.latitude),
-        longitude: Number(centroid.longitude),
+        latitude: centroid.lat,
+        longitude: centroid.lon,
         features: {
           event_id: selectedEventId,
           observation_count: eventMeta.observation_count,
@@ -908,49 +506,46 @@ export default function EventEvaluation({
       };
 
       await submitVerification(auth.request, payload);
-      cancelEdit();
-      setVerifSuccessMsg(`Verification saved for ${selectedEventId}.`);
-      setShowConfirmModal(false);
+      if (visibleReview.current === reviewScope) {
+        cancelEdit();
+        setVerifSuccessMsg(`Verification saved for ${selectedEventId}.`);
+        setShowConfirmModal(false);
+      }
       if (typeof onRefreshVerified === "function") {
         onRefreshVerified();
       }
     } catch (err) {
       if (err instanceof VerificationConflict) {
-        setVerificationConflict(true);
+        if (visibleReview.current === reviewScope) setVerificationConflict(true);
         onRefreshVerified?.();
       }
-      setVerifErrorMsg(`Verification submission failed: ${err.message}`);
-      setShowConfirmModal(false);
+      if (visibleReview.current === reviewScope) {
+        setVerifErrorMsg(`Verification submission failed: ${err.message}`);
+        setShowConfirmModal(false);
+      }
     } finally {
-      setSubmittingVerif(false);
+      if (visibleReview.current) setSubmittingVerif(false);
     }
   }
 
   return (
-    <div className="evaluation-workspace-container">
-      {/* 1. TOP HEADER & EVENT SELECTOR */}
+    <main className="evaluation-workspace-container" aria-labelledby="eval-title">
       <header className="eval-header">
-        <div className="eval-header-left">
-          <div className="eval-badge">
-            <span className="live-dot" /> Evidence-Based Analysis
+        <div className="eval-page-heading">
+          <div className="eval-page-symbol"><DashboardIcon name="radar" size={23} /></div>
+          <div className="eval-header-left">
+            <h1 id="eval-title">Event Evaluation</h1>
+            <p className="eval-subtitle">Satellite observations, supporting evidence, and analyst review</p>
           </div>
-          <h2>Event Evaluation</h2>
-          <p className="eval-subtitle">
-            Multi-source evidence assessment for persistent thermal events
-          </p>
         </div>
 
         <div className="eval-header-controls">
           <label className="event-selector-label">
-            <span>SELECT EVENT:</span>
+            <span>Event catalog</span>
             <select
               value={selectedEventId}
               onChange={(e) => {
-                const val = e.target.value;
-                setSelectedEventId(val);
-                if (typeof onSelectEvent === "function") {
-                  onSelectEvent(val);
-                }
+                onSelectEvent?.(e.target.value);
               }}
               className="event-dropdown"
               disabled={loadingEvents}
@@ -975,6 +570,7 @@ export default function EventEvaluation({
               onClick={prevEventCatalogPage}
               disabled={!hasPrevEventPage || loadingEvents}
               title="Previous 50 events"
+              aria-label="Previous event catalog page"
             >
               ‹
             </button>
@@ -987,21 +583,24 @@ export default function EventEvaluation({
               onClick={nextEventCatalogPage}
               disabled={!hasNextEventPage || loadingEvents}
               title="Next 50 events"
+              aria-label="Next event catalog page"
             >
               ›
             </button>
           </div>
 
-          <form onSubmit={handleJumpToEventSubmit} className="eval-jump-form" style={{ display: "flex", gap: "4px" }}>
+          <form onSubmit={handleJumpToEventSubmit} className="eval-jump-form">
             <input
               type="text"
+              aria-label="Event ID"
               placeholder="EVT-00XXXX"
               value={jumpInput}
               onChange={(e) => setJumpInput(e.target.value)}
               className="eval-jump-input"
-              title="Enter Event ID to jump directly"
+              spellCheck={false}
+              autoComplete="off"
             />
-            <button type="submit" className="eval-page-btn" disabled={!jumpInput.trim() || loadingEvents}>
+            <button type="submit" className="eval-page-btn" disabled={!jumpInput.trim()}>
               Go
             </button>
           </form>
@@ -1014,111 +613,66 @@ export default function EventEvaluation({
               title={`View chronological history for ${selectedEventId} in Temporal Explorer`}
               aria-label={`View history for ${selectedEventId}`}
             >
-              ◷ View History ({selectedEventId}) ↗
+              <DashboardIcon name="timeline" /> Open in Temporal Explorer
             </button>
           )}
         </div>
+        {onOpenBaseline && selectedEventId && (
+          <button type="button" className="eval-page-btn" onClick={() => onOpenBaseline(selectedEventId)}>
+            Compare with Historical Baseline
+          </button>
+        )}
       </header>
 
-      {/* ERROR & LOADING STATES */}
-      {loadingHistory && (
-        <div className="eval-loading-bar">
-          <div className="loading-spinner" />
-          <span>Retrieving observation history, geographic layers, and contextual evidence for {selectedEventId}...</span>
-        </div>
-      )}
-
-      {historyError && (
-        <div className="eval-error-card">
-          <span className="error-icon">⚠</span>
-          <div>
-            <strong>Event History Query Error</strong>
-            <p>{historyError}</p>
-          </div>
-        </div>
-      )}
-
-      {!historyData && !loadingHistory && !historyError && (
-        <div className="eval-empty-state">
-          <span className="empty-icon">🛰</span>
-          <strong>No Persistent Thermal Event Selected</strong>
-          <p>Please select an event ID from the dropdown above to begin evidence-based evaluation.</p>
-        </div>
-      )}
+      {catalogError && <div className="eval-source-message" role="status">
+        <span>Event catalog unavailable. You can still enter an event ID.</span>
+        <button type="button" className="eval-page-btn" onClick={retryCatalog}>Retry catalog</button>
+      </div>}
+      {loadingHistory && <div className="eval-loading-bar" role="status">
+        <div className="loading-spinner" aria-hidden="true" />
+        <span>Loading observation history for {selectedEventId}.</span>
+      </div>}
+      {historyError && <div className="eval-error-card" role="alert">
+        <div><strong>{history.status === "not-found" ? "Event not found" : "Event history unavailable"}</strong><p>{historyError}</p></div>
+        {history.status !== "not-found" && <button type="button" className="eval-page-btn" onClick={history.retry}>Retry event history</button>}
+      </div>}
+      {!historyData && !loadingHistory && !historyError && <p className="eval-empty-state">Choose an event or enter an event ID.</p>}
 
       {historyData && (
         <>
+          <section className="eval-brief" aria-labelledby="eval-event-id">
+            <div className="eval-brief-identity">
+              <p>{dataMode === "india" ? "All-India dataset" : "Eastern India demo dataset"}</p>
+              <h2 id="eval-event-id">{selectedEventId}</h2>
+              <span>{geoState === "Unavailable" ? "Location unavailable" : geoState} · {eventMeta.event_type || "Thermal event"}</span>
+            </div>
+            <dl className="eval-brief-metrics">
+              <div><dt>Satellite detections</dt><dd>{observations.length}</dd></div>
+              <div><dt>Persistence span</dt><dd>{evaluationMeasure(eventMeta.persistence_days, "days")}</dd></div>
+              <div><dt>Peak FRP</dt><dd>{evaluationMeasure(frpSummary.max, "MW")}</dd></div>
+              <div><dt>Prototype risk</dt><dd>{evaluationMeasure(eventMeta.risk_score, "/ 100")}</dd></div>
+            </dl>
+          </section>
+          {history.status === "empty" && <p className="eval-source-message" role="status">This event has no recorded observations.</p>}
+          <nav className="eval-section-nav" aria-label="Evaluation sections">
+            <a href="#eval-overview"><DashboardIcon name="activity" /> Observations</a>
+            <a href="#eval-location"><DashboardIcon name="map" /> Location</a>
+            <a href="#eval-evidence"><DashboardIcon name="layers" /> Evidence</a>
+            <a href="#eval-assessments"><DashboardIcon name="radar" /> Assessments</a>
+            <a href="#eval-review"><DashboardIcon name="verify" /> Analyst review</a>
+          </nav>
+          <section id="eval-overview" className="eval-workstream" aria-labelledby="eval-overview-title" tabIndex={-1}>
+            <h2 id="eval-overview-title">Event observations</h2>
           {/* ROW 1: EVENT SUMMARY & GEOGRAPHIC VALIDATION */}
           <div className="eval-grid-two">
             {/* 2. EVENT SUMMARY */}
             <section className="eval-panel">
               <div className="eval-panel-header">
                 <h3>
-                  <span className="panel-header-icon">📑</span>
+                  <span aria-hidden="true" className="panel-header-icon">📑</span>
                   Event Summary · {eventMeta.event_id}
                 </h3>
-                <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                  {onOpenTemporal && (
-                    <button
-                      type="button"
-                      onClick={() => onOpenTemporal(selectedEventId)}
-                      style={{
-                        background: "rgba(56, 189, 248, 0.12)",
-                        color: "#38bdf8",
-                        border: "1px solid rgba(56, 189, 248, 0.3)",
-                        padding: "3px 8px",
-                        borderRadius: "4px",
-                        fontSize: "11px",
-                        fontWeight: 700,
-                        cursor: "pointer"
-                      }}
-                      title={`Open chronological observations for ${selectedEventId} in Temporal Explorer`}
-                    >
-                      ◷ View History
-                    </button>
-                  )}
-                  <span className={`panel-chip ${String(eventMeta.risk_level || "low").toLowerCase()}`}>
-                    {eventMeta.risk_level || (eventMeta.event_type === "Single Observation Event" || eventMeta.observation_count === 1 ? "Unassessed" : "Low")}
-                  </span>
-                  {(eventMeta.event_type === "Single Observation Event" || eventMeta.observation_count === 1) && (
-                    <span
-                      style={{
-                        background: "rgba(249, 115, 22, 0.15)",
-                        color: "#f97316",
-                        border: "1px solid rgba(249, 115, 22, 0.35)",
-                        padding: "3px 8px",
-                        borderRadius: "4px",
-                        fontSize: "11px",
-                        fontWeight: 700
-                      }}
-                    >
-                      Single Observation Event
-                    </span>
-                  )}
-                  {mlClass && (
-                    <a
-                      href="#ai-ml-panel"
-                      style={{
-                        background: "rgba(139, 92, 246, 0.15)",
-                        color: "#c084fc",
-                        border: "1px solid rgba(139, 92, 246, 0.35)",
-                        padding: "3px 8px",
-                        borderRadius: "4px",
-                        fontSize: "11px",
-                        fontWeight: 700,
-                        textDecoration: "none",
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: "4px"
-                      }}
-                      title="Jump directly to AI Intelligence — Random Forest Classification"
-                    >
-                      <span>🌲 RF ML:</span>
-                      <strong>{mlClass}</strong>
-                      {mlConfidence != null && <span>({(mlConfidence * 100).toFixed(0)}%)</span>}
-                    </a>
-                  )}
-                </div>
+                <span className="panel-chip">{eventMeta.risk_level ? eventMeta.risk_level + " risk" : "Risk unassessed"}</span>
               </div>
 
               <div className="eval-data-grid">
@@ -1132,21 +686,21 @@ export default function EventEvaluation({
                 <div className="eval-data-row">
                   <span className="eval-data-label">Sequence Status</span>
                   <strong className="eval-data-value highlight">
-                    {eventMeta.event_type === "Single Observation Event" || eventMeta.observation_count === 1 ? "Single Observation" : "Monitored Cluster"}
+                    {observations.length === 0 ? "No recorded observations" : observations.length === 1 ? "Single observation" : "Multiple observations"}
                   </strong>
                 </div>
 
                 <div className="eval-data-row">
                   <span className="eval-data-label">Discrete Sensor Detections</span>
                   <strong className="eval-data-value">
-                    {eventMeta.observation_count} {eventMeta.observation_count === 1 ? "observation" : "observations"}
+                    {observations.length} {observations.length === 1 ? "observation" : "observations"}
                   </strong>
                 </div>
 
                 <div className="eval-data-row">
                   <span className="eval-data-label">Persistence Span</span>
                   <strong className="eval-data-value">
-                    {eventMeta.persistence_days} {eventMeta.persistence_days === 1 ? "day" : "days"}
+                    {evaluationMeasure(eventMeta.persistence_days, "days")}
                   </strong>
                 </div>
 
@@ -1163,16 +717,16 @@ export default function EventEvaluation({
                 <div className="eval-data-row">
                   <span className="eval-data-label">Spatial Centroid</span>
                   <strong className="eval-data-value mono">
-                    {Number(centroid.latitude).toFixed(5)}°, {Number(centroid.longitude).toFixed(5)}°
+                    {centroidLabel}
                   </strong>
                 </div>
 
                 <div className="eval-data-row">
                   <span className="eval-data-label">Spatial Footprint Extent</span>
                   <strong className="eval-data-value mono">
-                    {minLat != null && maxLat != null
+                    {minLat != null && maxLat != null && minLon != null && maxLon != null
                       ? `ΔLat ${(maxLat - minLat).toFixed(3)}° · ΔLon ${(maxLon - minLon).toFixed(3)}°`
-                      : "Point Anomaly"}
+                      : "Unavailable"}
                   </strong>
                 </div>
 
@@ -1200,7 +754,7 @@ export default function EventEvaluation({
                 <div className="eval-data-row">
                   <span className="eval-data-label">ML Classification</span>
                   <strong className="eval-data-value" style={{ color: "#38bdf8", fontWeight: 700 }}>
-                    {mlClass ? `${mlClass} (${((mlConfidence || 0) * 100).toFixed(1)}%)` : (loadingMlPrediction || loadingAssessment ? "Predicting..." : "ML classification unavailable")}
+                    {mlClass ? (formatClassName(mlClass) + (confidence === null ? "" : " (" + confidence + "%)")) : (loadingMlPrediction || loadingAssessment ? "Predicting..." : "ML classification unavailable")}
                   </strong>
                 </div>
               </div>
@@ -1214,7 +768,7 @@ export default function EventEvaluation({
             <section className="eval-panel">
               <div className="eval-panel-header">
                 <h3>
-                  <span className="panel-header-icon">🌐</span>
+                  <span aria-hidden="true" className="panel-header-icon">🌐</span>
                   Geographic Validation
                 </h3>
                 <span className="panel-chip live">{geoDomain}</span>
@@ -1264,7 +818,7 @@ export default function EventEvaluation({
             <section className="eval-panel">
               <div className="eval-panel-header">
                 <h3>
-                  <span className="panel-header-icon">🔥</span>
+                  <span aria-hidden="true" className="panel-header-icon">🔥</span>
                   Thermal Evidence (NASA FIRMS VIIRS)
                 </h3>
                 <span className="panel-chip live">{observations.length} Detections</span>
@@ -1274,7 +828,7 @@ export default function EventEvaluation({
                 <div className="stat-metric-cell">
                   <span className="stat-cell-kicker">BRIGHTNESS MIN</span>
                   <div className="stat-cell-number">{brightnessSummary.min != null ? `${brightnessSummary.min} K` : "—"}</div>
-                  <span className="stat-cell-unit">VIIRS $T_4$ (4µm)</span>
+                  <span className="stat-cell-unit">VIIRS T4 (4 µm)</span>
                 </div>
 
                 <div className="stat-metric-cell">
@@ -1314,8 +868,8 @@ export default function EventEvaluation({
 
               {/* Sparkline time-series trends */}
               <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-                <CompactBrightnessChart observations={observations} />
-                <CompactFrpChart observations={observations} />
+                <CompactThermalChart observations={observations} metric="brightness" />
+                <CompactThermalChart observations={observations} metric="frp" />
               </div>
 
               <div className="eval-limitation-box">
@@ -1327,7 +881,7 @@ export default function EventEvaluation({
             <section className="eval-panel">
               <div className="eval-panel-header">
                 <h3>
-                  <span className="panel-header-icon">⏳</span>
+                  <span aria-hidden="true" className="panel-header-icon">⏳</span>
                   Temporal / Persistence Analysis
                 </h3>
                 <span className="panel-chip live">
@@ -1374,8 +928,8 @@ export default function EventEvaluation({
                           className="timeline-dot"
                           style={{ backgroundColor: riskColor(obs.risk_level) }}
                         />
-                        <span className="timeline-date-label">{formatShortDate(obs.acq_date)}</span>
-                        <span className="timeline-time-label">{formatAcqTime(obs.acq_time)}</span>
+                        <span className="timeline-date-label">{formatObservationDate(observationTimestamp(obs))}</span>
+                        <span className="timeline-time-label">{formatObservationTime(observationTimestamp(obs))}</span>
                       </div>
                       {idx < Math.min(observations.length - 1, 17) && <div className="timeline-connector" />}
                     </React.Fragment>
@@ -1394,13 +948,16 @@ export default function EventEvaluation({
             </section>
           </div>
 
+          </section>
+          <section id="eval-location" className="eval-workstream" aria-labelledby="eval-location-title" tabIndex={-1}>
+            <h2 id="eval-location-title">Location and infrastructure</h2>
           {/* ROW 3: SPATIAL ANALYSIS & FACILITY CONTEXT */}
           <div className="eval-grid-two">
             {/* 6. SPATIAL ANALYSIS */}
             <section className="eval-panel">
               <div className="eval-panel-header">
                 <h3>
-                  <span className="panel-header-icon">🗺</span>
+                  <span aria-hidden="true" className="panel-header-icon">🗺</span>
                   Spatial Footprint & Extent
                 </h3>
                 <span className="panel-chip live">3.0 km Spatiotemporal Cluster</span>
@@ -1409,25 +966,25 @@ export default function EventEvaluation({
               <div className="eval-data-grid">
                 <div className="eval-data-row">
                   <span className="eval-data-label">Centroid Latitude</span>
-                  <strong className="eval-data-value mono">{Number(centroid.latitude).toFixed(5)}° N</strong>
+                  <strong className="eval-data-value mono">{centroid ? centroid.lat.toFixed(5) + "°" : "Unavailable"}</strong>
                 </div>
 
                 <div className="eval-data-row">
                   <span className="eval-data-label">Centroid Longitude</span>
-                  <strong className="eval-data-value mono">{Number(centroid.longitude).toFixed(5)}° E</strong>
+                  <strong className="eval-data-value mono">{centroid ? centroid.lon.toFixed(5) + "°" : "Unavailable"}</strong>
                 </div>
 
                 <div className="eval-data-row">
                   <span className="eval-data-label">Bounding Latitude (Min → Max)</span>
                   <strong className="eval-data-value mono">
-                    {minLat != null ? `${minLat.toFixed(4)}° → ${maxLat.toFixed(4)}°` : "—"}
+                    {minLat != null && maxLat != null ? `${minLat.toFixed(4)}° → ${maxLat.toFixed(4)}°` : "—"}
                   </strong>
                 </div>
 
                 <div className="eval-data-row">
                   <span className="eval-data-label">Bounding Longitude (Min → Max)</span>
                   <strong className="eval-data-value mono">
-                    {minLon != null ? `${minLon.toFixed(4)}° → ${maxLon.toFixed(4)}°` : "—"}
+                    {minLon != null && maxLon != null ? `${minLon.toFixed(4)}° → ${maxLon.toFixed(4)}°` : "—"}
                   </strong>
                 </div>
               </div>
@@ -1438,38 +995,42 @@ export default function EventEvaluation({
                   <button
                     type="button"
                     className={`map-layer-btn ${mapBaseLayer === "standard" ? "active" : ""}`}
-                    onClick={() => setMapBaseLayer("standard")}
+                    aria-pressed={mapBaseLayer === "standard"}
+                    onClick={() => { setTileFailure(false); setMapBaseLayer("standard"); }}
                   >
                     Standard
                   </button>
                   <button
                     type="button"
                     className={`map-layer-btn ${mapBaseLayer === "satellite" ? "active" : ""}`}
-                    onClick={() => setMapBaseLayer("satellite")}
+                    aria-pressed={mapBaseLayer === "satellite"}
+                    onClick={() => { setTileFailure(false); setMapBaseLayer("satellite"); }}
                   >
                     Satellite
                   </button>
                 </div>
 
-                <MapContainer
-                  center={[Number(centroid.latitude), Number(centroid.longitude)]}
+                {mapCenter && <MapContainer
+                  center={[mapCenter.lat, mapCenter.lon]}
                   zoom={12}
                   style={{ height: "100%", width: "100%", background: "#0b0f19" }}
                   scrollWheelZoom={false}
                 >
-                  <RecenterMap lat={Number(centroid.latitude)} lon={Number(centroid.longitude)} zoom={12} />
+                  <RecenterMap lat={mapCenter.lat} lon={mapCenter.lon} zoom={12} />
 
                   {mapBaseLayer === "satellite" ? (
                     <TileLayer
                       attribution="&copy; Esri, Maxar, Earthstar Geographics"
                       url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
                       maxZoom={18}
+                      eventHandlers={{ loading: () => setTileFailure(false), tileerror: () => setTileFailure(true) }}
                     />
                   ) : (
                     <TileLayer
-                      attribution="Tiles &copy; Esri"
-                      url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}"
+                      attribution="&copy; OpenStreetMap contributors"
+                      url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
                       maxZoom={18}
+                      eventHandlers={{ loading: () => setTileFailure(false), tileerror: () => setTileFailure(true) }}
                     />
                   )}
 
@@ -1490,9 +1051,8 @@ export default function EventEvaluation({
                     />
                   )}
 
-                  {/* Centroid Marker */}
-                  <CircleMarker
-                    center={[Number(centroid.latitude), Number(centroid.longitude)]}
+                  {centroid && <CircleMarker
+                    center={[centroid.lat, centroid.lon]}
                     radius={8}
                     pathOptions={{
                       color: "#ffffff",
@@ -1503,19 +1063,16 @@ export default function EventEvaluation({
                   >
                     <Popup>
                       <strong>Event Centroid · {eventMeta.event_id}</strong>
-                      <div>{Number(centroid.latitude).toFixed(5)}°, {Number(centroid.longitude).toFixed(5)}°</div>
+                      <div>{centroidLabel}</div>
                     </Popup>
-                  </CircleMarker>
+                  </CircleMarker>}
 
                   {/* Observations */}
-                  {observations.map((obs, idx) => {
-                    const lat = Number(obs.latitude);
-                    const lon = Number(obs.longitude);
-                    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+                  {mappedObservations.map(({ observation: obs, index: idx, point }) => {
                     return (
                       <CircleMarker
                         key={`map-obs-${idx}`}
-                        center={[lat, lon]}
+                        center={[point.lat, point.lon]}
                         radius={5}
                         pathOptions={{
                           color: "#ffffff",
@@ -1527,13 +1084,15 @@ export default function EventEvaluation({
                         <Popup>
                           <strong>Obs #{idx + 1}</strong>
                           <div>Time: {formatDateTimeLabel(obs)}</div>
-                          <div>FRP: {obs.frp || "Unavailable"} MW</div>
+                          <div>FRP: {evaluationMeasure(obs.frp, "MW")}</div>
                         </Popup>
                       </CircleMarker>
                     );
                   })}
-                </MapContainer>
+                </MapContainer>}
+                {!mapCenter && <p className="eval-map-message" role="status">No confirmed event or observation coordinates are available.</p>}
               </div>
+              {tileFailure && mapCenter && <p className="eval-muted" role="status">Basemap tiles could not load. Observation coordinates remain available.</p>}
 
               <div className="eval-limitation-box">
                 <strong>Spatial Geometry Resolution:</strong> VIIRS 375m pixels have an ellipsoidal ground footprint that expands toward the scan edge. Sub-pixel thermal sources within the footprint are localized to the pixel center coordinate.
@@ -1544,10 +1103,10 @@ export default function EventEvaluation({
             <section className="eval-panel">
               <div className="eval-panel-header">
                 <h3>
-                  <span className="panel-header-icon">🏭</span>
+                  <span aria-hidden="true" className="panel-header-icon">🏭</span>
                   Infrastructure & Facility Context (OSM 5km)
                 </h3>
-                <span className="panel-chip live">OpenStreetMap / Overpass</span>
+                <span className="panel-chip">{assets?.fallback ? "OSM offline index" : "OpenStreetMap"}</span>
               </div>
 
               {loadingAssets && (
@@ -1557,52 +1116,56 @@ export default function EventEvaluation({
                 </div>
               )}
 
+              {assetError && <p className="eval-muted" role="status">{assetError} <button className="eval-page-btn" type="button" onClick={retryAssets}>Retry infrastructure</button></p>}
+              {!centroid && <p className="eval-muted">Facility search requires a confirmed centroid.</p>}
+              {assets?.fallback && <p className="eval-muted">Offline OpenStreetMap industrial index. Other infrastructure categories are unavailable.</p>}
+              {assets?.refreshing && <p className="eval-muted">Showing cached infrastructure while a refresh runs.</p>}
               {/* Infrastructure counts */}
               <div className="facility-counts-grid">
                 <div className="facility-count-box">
-                  <span className="facility-count-icon">🏭</span>
+                  <span aria-hidden="true" className="facility-count-icon">🏭</span>
                   <div className="facility-count-meta">
-                    <span className="facility-count-num">{assets?.counts?.industrial ?? "0"}</span>
+                    <span className="facility-count-num">{evaluationMeasure(evaluationAssetCount(assets, "industrial"))}</span>
                     <span className="facility-count-title">Industrial</span>
                   </div>
                 </div>
 
                 <div className="facility-count-box">
-                  <span className="facility-count-icon">⚡</span>
+                  <span aria-hidden="true" className="facility-count-icon">⚡</span>
                   <div className="facility-count-meta">
-                    <span className="facility-count-num">{assets?.counts?.power ?? "0"}</span>
+                    <span className="facility-count-num">{evaluationMeasure(evaluationAssetCount(assets, "power"))}</span>
                     <span className="facility-count-title">Power Grid</span>
                   </div>
                 </div>
 
                 <div className="facility-count-box">
-                  <span className="facility-count-icon">🏢</span>
+                  <span aria-hidden="true" className="facility-count-icon">🏢</span>
                   <div className="facility-count-meta">
-                    <span className="facility-count-num">{assets?.counts?.buildings ?? "0"}</span>
+                    <span className="facility-count-num">{evaluationMeasure(evaluationAssetCount(assets, "buildings"))}</span>
                     <span className="facility-count-title">Buildings</span>
                   </div>
                 </div>
 
                 <div className="facility-count-box">
-                  <span className="facility-count-icon">🏥</span>
+                  <span aria-hidden="true" className="facility-count-icon">🏥</span>
                   <div className="facility-count-meta">
-                    <span className="facility-count-num">{assets?.counts?.hospitals ?? "0"}</span>
+                    <span className="facility-count-num">{evaluationMeasure(evaluationAssetCount(assets, "hospitals"))}</span>
                     <span className="facility-count-title">Hospitals</span>
                   </div>
                 </div>
 
                 <div className="facility-count-box">
-                  <span className="facility-count-icon">🏫</span>
+                  <span aria-hidden="true" className="facility-count-icon">🏫</span>
                   <div className="facility-count-meta">
-                    <span className="facility-count-num">{assets?.counts?.schools ?? "0"}</span>
+                    <span className="facility-count-num">{evaluationMeasure(evaluationAssetCount(assets, "schools"))}</span>
                     <span className="facility-count-title">Schools</span>
                   </div>
                 </div>
 
                 <div className="facility-count-box">
-                  <span className="facility-count-icon">🛣</span>
+                  <span aria-hidden="true" className="facility-count-icon">🛣</span>
                   <div className="facility-count-meta">
-                    <span className="facility-count-num">{assets?.counts?.roads ?? "0"}</span>
+                    <span className="facility-count-num">{evaluationMeasure(evaluationAssetCount(assets, "roads"))}</span>
                     <span className="facility-count-title">Highways</span>
                   </div>
                 </div>
@@ -1610,7 +1173,7 @@ export default function EventEvaluation({
 
               {/* Nearest facility detection */}
               <div className="nearest-facility-card">
-                <span className="eval-data-label">Nearest Mapped Infrastructure</span>
+                <span className="eval-data-label">Nearest mapped infrastructure</span>
                 {nearestFacility ? (
                   <div>
                     <strong style={{ color: "#f8fafc", fontSize: "13px" }}>
@@ -1622,7 +1185,9 @@ export default function EventEvaluation({
                   </div>
                 ) : (
                   <div style={{ fontSize: "12px", color: "#64748b" }}>
-                    {assetError ? "Overpass query unavailable for this coordinate" : "No mapped industrial or public facilities found within 5.0 km"}
+                    {loadingAssets ? "Awaiting the infrastructure query." : !assets
+                      ? "Facility proximity is unavailable." : assets.fallback
+                        ? "The offline index returned no inspectable industrial locations." : "No mapped infrastructure was returned within 5 km."}
                   </div>
                 )}
               </div>
@@ -1633,6 +1198,9 @@ export default function EventEvaluation({
             </section>
           </div>
 
+          </section>
+          <section id="eval-evidence" className="eval-workstream" aria-labelledby="eval-evidence-title" tabIndex={-1}>
+            <h2 id="eval-evidence-title">Evidence and historical comparison</h2>
           {/* ROW 4: HISTORICAL BASELINE & EVIDENCE PROFILE */}
           <div className="eval-grid-two">
             {/* 8. HISTORICAL BASELINE & ANOMALY ANALYSIS (STEP 6) */}
@@ -1658,12 +1226,13 @@ export default function EventEvaluation({
                 const baseM = anomalyData?.baseline_metrics || {};
                 const comp = anomalyData?.comparisons || {};
                 const stdDev = anomalyData?.standardized_deviation || {};
+                const referencePeriod = anomalyData?.historical_reference_period ?? baselineSummary?.period;
 
                 return (
                   <>
                     <div className="eval-panel-header">
                       <h3>
-                        <span className="panel-header-icon">📊</span>
+                        <span aria-hidden="true" className="panel-header-icon">📊</span>
                         Historical Baseline & Anomaly Analysis
                       </h3>
                       {anomalyData && !baselineError ? (
@@ -1679,13 +1248,16 @@ export default function EventEvaluation({
 
                     {(loadingBaseline || (loadingAnomaly && !baselineError)) && (
                       <div className="eval-loading-bar" style={{ margin: "14px 0" }}>
-                        <div className="loading-spinner" />
+                        <div className="loading-spinner" aria-hidden="true" />
                         <span>Comparing event metrics against NASA FIRMS historical baseline...</span>
                       </div>
                     )}
 
                     {!loadingBaseline && (baselineError || (!loadingAnomaly && anomalyError)) && (
-                      <BaselineUnavailable className="baseline-unavailable-box" reason={baselineError || anomalyError} />
+                      <div className="eval-source-status">
+                        <BaselineUnavailable className="baseline-unavailable-box" reason={baselineError || anomalyError} />
+                        <button type="button" className="eval-page-btn" onClick={baselineError ? retryBaseline : retryAnomaly}>Retry comparison</button>
+                      </div>
                     )}
 
                     {anomalyData && !baselineError && !loadingBaseline && !loadingAnomaly && (
@@ -1699,7 +1271,7 @@ export default function EventEvaluation({
                             <div className="anomaly-banner-badges">
                               {anomalyData.is_fallback ? (
                                 <span className="baseline-scope-tag fallback" title="No historical detections in local 0.1° cell; regional baseline used">
-                                  ⚠ Regional Fallback Baseline (82°–90°E, 20°–27°N)
+                                  Regional reference{baselineSummary?.monitoring_region?.name ? " · " + baselineSummary.monitoring_region.name : ""}
                                 </span>
                               ) : (
                                 <span className="baseline-scope-tag cell" title={`0.1° cell centered at ${anomalyData.grid_cell?.cell_id}`}>
@@ -1707,7 +1279,7 @@ export default function EventEvaluation({
                                 </span>
                               )}
                               <span className="baseline-scope-tag period">
-                                June 1–30, 2026 ({anomalyData.baseline_source})
+                                {referencePeriod?.start && referencePeriod.end ? formatShortDate(referencePeriod.start) + " – " + formatShortDate(referencePeriod.end) : "Reference period unavailable"}
                               </span>
                             </div>
                           </div>
@@ -1717,20 +1289,20 @@ export default function EventEvaluation({
                         </div>
 
                         {/* Comparison Table */}
-                        <div className="anomaly-table-wrapper">
+                        <div className="anomaly-table-wrapper" role="region" aria-label="Historical comparison table" tabIndex={0}>
                           <table className="anomaly-comparison-table">
                             <thead>
                               <tr>
-                                <th>Metric</th>
-                                <th>Current Event ({selectedEventId})</th>
-                                <th>Historical Baseline (June 2026 SP)</th>
-                                <th>Variance (Δ)</th>
-                                <th>Standardized (z)</th>
+                                <th scope="col">Metric</th>
+                                <th scope="col">Current Event ({selectedEventId})</th>
+                                <th scope="col">Historical Baseline (reference period)</th>
+                                <th scope="col">Variance (Δ)</th>
+                                <th scope="col">Standardized (z)</th>
                               </tr>
                             </thead>
                             <tbody>
                               <tr>
-                                <td><strong>Mean Brightness ($T_4$)</strong></td>
+                                <td><strong>Mean Brightness (T4)</strong></td>
                                 <td>{curM.mean_brightness != null ? `${curM.mean_brightness} K` : "—"}</td>
                                 <td>
                                   {baseM.mean_brightness != null
@@ -1746,16 +1318,16 @@ export default function EventEvaluation({
                                   <span className="anomaly-z-tag">
                                     {stdDev.brightness_z_score != null
                                       ? `${stdDev.brightness_z_score > 0 ? "+" : ""}${stdDev.brightness_z_score}σ`
-                                      : "Unavailable (n<3)"}
+                                      : "Unavailable"}
                                   </span>
                                 </td>
                               </tr>
 
                               <tr>
-                                <td><strong>Max Brightness ($T_4$)</strong></td>
+                                <td><strong>Max Brightness (T4)</strong></td>
                                 <td>{curM.max_brightness != null ? `${curM.max_brightness} K` : "—"}</td>
                                 <td>{baseM.max_brightness != null ? `${baseM.max_brightness} K` : "—"}</td>
-                                <td className={((curM.max_brightness || 0) - (baseM.max_brightness || 0)) > 0 ? "anomaly-diff-positive" : "anomaly-diff-negative"}>
+                                <td className={curM.max_brightness == null || baseM.max_brightness == null ? undefined : curM.max_brightness > baseM.max_brightness ? "anomaly-diff-positive" : curM.max_brightness < baseM.max_brightness ? "anomaly-diff-negative" : undefined}>
                                   {curM.max_brightness != null && baseM.max_brightness != null
                                     ? `${((curM.max_brightness - baseM.max_brightness) > 0 ? "+" : "")}${(curM.max_brightness - baseM.max_brightness).toFixed(2)} K`
                                     : "—"}
@@ -1780,7 +1352,7 @@ export default function EventEvaluation({
                                   <span className="anomaly-z-tag">
                                     {stdDev.frp_z_score != null
                                       ? `${stdDev.frp_z_score > 0 ? "+" : ""}${stdDev.frp_z_score}σ`
-                                      : "Unavailable (n<3)"}
+                                      : "Unavailable"}
                                   </span>
                                 </td>
                               </tr>
@@ -1789,7 +1361,7 @@ export default function EventEvaluation({
                                 <td><strong>Max Fire Radiative Power (FRP)</strong></td>
                                 <td>{curM.max_frp != null ? `${curM.max_frp} MW` : "—"}</td>
                                 <td>{baseM.max_frp != null ? `${baseM.max_frp} MW` : "—"}</td>
-                                <td className={((curM.max_frp || 0) - (baseM.max_frp || 0)) > 0 ? "anomaly-diff-positive" : "anomaly-diff-negative"}>
+                                <td className={curM.max_frp == null || baseM.max_frp == null ? undefined : curM.max_frp > baseM.max_frp ? "anomaly-diff-positive" : curM.max_frp < baseM.max_frp ? "anomaly-diff-negative" : undefined}>
                                   {curM.max_frp != null && baseM.max_frp != null
                                     ? `${((curM.max_frp - baseM.max_frp) > 0 ? "+" : "")}${(curM.max_frp - baseM.max_frp).toFixed(2)} MW`
                                     : "—"}
@@ -1800,11 +1372,11 @@ export default function EventEvaluation({
                               <tr>
                                 <td><strong>Observation Activity</strong></td>
                                 <td>{curM.observation_count} obs ({curM.observation_days} active days / {curM.persistence_days}d)</td>
-                                <td>{baseM.observation_count} obs (June 2026 SP)</td>
+                                <td>{baseM.observation_count} obs (reference period)</td>
                                 <td>Ratio: <strong>{comp.observation_activity_ratio != null ? `${comp.observation_activity_ratio}x` : "—"}</strong></td>
                                 <td>
                                   <span className="baseline-spec-tag" style={{ fontSize: "10px" }}>
-                                    {comp.observation_activity_ratio > 1.5 ? "ELEVATED_ACTIVITY" : comp.observation_activity_ratio < 0.5 ? "LOW_ACTIVITY" : "NORMAL_FREQUENCY"}
+                                    {comp.observation_activity_ratio == null ? "Unavailable" : comp.observation_activity_ratio > 1.5 ? "ELEVATED_ACTIVITY" : comp.observation_activity_ratio < 0.5 ? "LOW_ACTIVITY" : "NORMAL_FREQUENCY"}
                                   </span>
                                 </td>
                               </tr>
@@ -1812,75 +1384,11 @@ export default function EventEvaluation({
                           </table>
                         </div>
 
-                        {/* Compact Visual Comparison Bars */}
                         <div className="anomaly-visual-bars">
-                          <div className="anomaly-bar-card">
-                            <div className="anomaly-bar-header">
-                              <span>Brightness ($T_4$) Baseline Comparison</span>
-                              <span>Event: <strong>{curM.mean_brightness} K</strong> vs Baseline: <strong>{baseM.mean_brightness} K</strong></span>
-                            </div>
-                            <div className="anomaly-bar-track">
-                              {(() => {
-                                const cur = curM.mean_brightness || 300;
-                                const base = baseM.mean_brightness || 300;
-                                const std = stdDev.historical_brightness_std || 10;
-                                const min = Math.min(cur, base - std * 1.5) - 5;
-                                const max = Math.max(cur, base + std * 1.5) + 5;
-                                const span = max - min || 1;
-                                const curPct = Math.max(0, Math.min(100, ((cur - min) / span) * 100));
-                                const basePct = Math.max(0, Math.min(100, ((base - min) / span) * 100));
-                                const bandLeft = Math.max(0, Math.min(100, ((base - std - min) / span) * 100));
-                                const bandWidth = Math.max(2, Math.min(100 - bandLeft, ((std * 2) / span) * 100));
-                                return (
-                                  <div className="gauge-track-inner">
-                                    <div className="gauge-band-std" style={{ left: `${bandLeft}%`, width: `${bandWidth}%` }} title={`Baseline ±1σ range (${(base-std).toFixed(1)}K - ${(base+std).toFixed(1)}K)`} />
-                                    <div className="gauge-tick-baseline" style={{ left: `${basePct}%` }} title={`Baseline Mean: ${base}K`} />
-                                    <div className="gauge-marker-event" style={{ left: `${curPct}%` }} title={`Current Event Mean: ${cur}K`} />
-                                  </div>
-                                );
-                              })()}
-                            </div>
-                            <div className="anomaly-bar-footer">
-                              <span>Low Radiance</span>
-                              <span className="legend-item"><span className="legend-dot std-band" /> Baseline Mean ±1σ</span>
-                              <span className="legend-item"><span className="legend-dot event-marker" /> Current Event Mean</span>
-                              <span>High Radiance</span>
-                            </div>
-                          </div>
-
-                          <div className="anomaly-bar-card">
-                            <div className="anomaly-bar-header">
-                              <span>Fire Radiative Power (FRP) Baseline Comparison</span>
-                              <span>Event: <strong>{curM.mean_frp} MW</strong> vs Baseline: <strong>{baseM.mean_frp} MW</strong></span>
-                            </div>
-                            <div className="anomaly-bar-track">
-                              {(() => {
-                                const cur = curM.mean_frp || 1;
-                                const base = baseM.mean_frp || 1;
-                                const std = stdDev.historical_frp_std || 1;
-                                const min = 0;
-                                const max = Math.max(cur, base + std * 1.5, 5) * 1.2;
-                                const span = max - min || 1;
-                                const curPct = Math.max(0, Math.min(100, ((cur - min) / span) * 100));
-                                const basePct = Math.max(0, Math.min(100, ((base - min) / span) * 100));
-                                const bandLeft = Math.max(0, Math.min(100, ((Math.max(0, base - std) - min) / span) * 100));
-                                const bandWidth = Math.max(2, Math.min(100 - bandLeft, ((std * 2) / span) * 100));
-                                return (
-                                  <div className="gauge-track-inner">
-                                    <div className="gauge-band-std" style={{ left: `${bandLeft}%`, width: `${bandWidth}%` }} title={`Baseline ±1σ range (${Math.max(0, base-std).toFixed(1)}MW - ${(base+std).toFixed(1)}MW)`} />
-                                    <div className="gauge-tick-baseline" style={{ left: `${basePct}%` }} title={`Baseline Mean: ${base}MW`} />
-                                    <div className="gauge-marker-event" style={{ left: `${curPct}%` }} title={`Current Event Mean: ${cur}MW`} />
-                                  </div>
-                                );
-                              })()}
-                            </div>
-                            <div className="anomaly-bar-footer">
-                              <span>0 MW</span>
-                              <span className="legend-item"><span className="legend-dot std-band" /> Baseline Mean ±1σ</span>
-                              <span className="legend-item"><span className="legend-dot event-marker" /> Current Event Mean</span>
-                              <span>Peak FRP</span>
-                            </div>
-                          </div>
+                          <EvaluationGauge title="Mean brightness" unit="K" current={curM.mean_brightness}
+                            reference={baseM.mean_brightness} deviation={stdDev.historical_brightness_std} />
+                          <EvaluationGauge title="Mean fire radiative power" unit="MW" current={curM.mean_frp}
+                            reference={baseM.mean_frp} deviation={stdDev.historical_frp_std} />
                         </div>
 
                         {/* Scientific Limitations & Provenance Note */}
@@ -1898,7 +1406,7 @@ export default function EventEvaluation({
             <section className="eval-panel" id="eval-section-evidence">
               <div className="eval-panel-header">
                 <h3>
-                  <span className="panel-header-icon">📋</span>
+                  <span aria-hidden="true" className="panel-header-icon">📋</span>
                   Evidence Profile & Fusion
                 </h3>
                 {evidenceData ? (
@@ -1912,14 +1420,14 @@ export default function EventEvaluation({
 
               {loadingEvidence && (
                 <div className="eval-loading-bar" style={{ margin: "14px 0" }}>
-                  <div className="loading-spinner" />
+                  <div className="loading-spinner" aria-hidden="true" />
                   <span>Synthesizing multi-source evidence profile...</span>
                 </div>
               )}
 
               {evidenceError && !loadingEvidence && !evidenceData && (
                 <div className="eval-error-card" style={{ padding: "10px 14px", margin: "12px 0" }}>
-                  <span>⚠</span> {evidenceError}
+                  <span>⚠</span> {evidenceError} <button type="button" className="eval-page-btn" onClick={retryEvidence}>Retry evidence</button>
                 </div>
               )}
 
@@ -1991,7 +1499,7 @@ export default function EventEvaluation({
                             Δ Brightness: <strong>{evidenceData.historical?.brightness_percent_difference != null ? `${evidenceData.historical.brightness_percent_difference > 0 ? "+" : ""}${evidenceData.historical.brightness_percent_difference}%` : "—"}</strong>
                           </span>
                           <span className="evidence-card-sub">
-                            $z$-score: {evidenceData.historical?.brightness_z_score != null ? `${evidenceData.historical.brightness_z_score > 0 ? "+" : ""}${evidenceData.historical.brightness_z_score}σ` : "Unavailable (n<3)"}
+                            $z$-score: {evidenceData.historical?.brightness_z_score != null ? `${evidenceData.historical.brightness_z_score > 0 ? "+" : ""}${evidenceData.historical.brightness_z_score}σ` : "Unavailable"}
                           </span>
                         </div>
                       ) : (
@@ -2006,12 +1514,12 @@ export default function EventEvaluation({
                       <div className="evidence-card-header">
                         <span className="evidence-card-title">Geographic Validation</span>
                         <span className="evidence-card-badge strength-strong">
-                          {evidenceData.geographic?.status || "VALIDATED"}
+                          {evidenceData.geographic?.status || "Unavailable"}
                         </span>
                       </div>
                       <div className="evidence-card-body">
                         <span className="evidence-card-metric">
-                          {evidenceData.geographic?.land_water_class || "LAND"}
+                          {evidenceData.geographic?.land_water_class || "Unavailable"}
                         </span>
                         <span className="evidence-card-sub">
                           State: <strong>{evidenceData.geographic?.state || geoState}</strong>
@@ -2032,7 +1540,7 @@ export default function EventEvaluation({
                       </div>
                       <div className="evidence-card-body">
                         <span className="evidence-card-metric">
-                          ~{evidenceData.spatial?.observed_footprint?.approximate_area_km2 || 0.14} km² footprint
+                          {evaluationMeasure(evidenceData.spatial?.observed_footprint?.approximate_area_km2, "km²")} footprint
                         </span>
                         <span className="evidence-card-sub">
                           Centroid: <strong>{evidenceData.spatial?.centroid?.latitude}°, {evidenceData.spatial?.centroid?.longitude}°</strong>
@@ -2057,10 +1565,10 @@ export default function EventEvaluation({
                       </div>
                       <div className="evidence-card-body">
                         <span className="evidence-card-metric">
-                          {evidenceData.facility_context?.facilities_count || 0} facility(ies) within 5km
+                          {evidenceData.facility_context?.status === "UNAVAILABLE" ? "Facility counts unavailable" : evaluationMeasure(evidenceData.facility_context?.facilities_count, "facilities within 5 km")}
                         </span>
                         <span className="evidence-card-sub">
-                          Industrial: <strong>{evidenceData.facility_context?.industrial_count || 0}</strong> · Power: <strong>{evidenceData.facility_context?.power_count || 0}</strong>
+                          Industrial: <strong>{evaluationMeasure(evidenceData.facility_context?.status === "UNAVAILABLE" ? null : evidenceData.facility_context?.industrial_count)}</strong> · Power: <strong>{evaluationMeasure(evidenceData.facility_context?.status === "UNAVAILABLE" ? null : evidenceData.facility_context?.power_count)}</strong>
                         </span>
                         <span className="evidence-card-caveat">
                           {evidenceData.facility_context?.contextual_caveat || "Contextual only; proximity does not establish causation."}
@@ -2084,7 +1592,7 @@ export default function EventEvaluation({
                   ) : (
                     <div className="contradictions-box clean">
                       <div className="contradictions-title" style={{ color: "#34d399", margin: 0 }}>
-                        <span>✓</span> No major evidence contradictions identified across thermal, temporal, geographic, and facility datasets.
+                        <span>✓</span> No contradictions reported by the evidence service.
                       </div>
                     </div>
                   )}
@@ -2136,59 +1644,60 @@ export default function EventEvaluation({
                 </>
               )}
 
-              {/* Detailed Matrix Table */}
-              <div style={{ overflowX: "auto", marginTop: "14px" }}>
+              <details className="eval-disclosure">
+                <summary>Evidence sources and limitations</summary>
+                <div className="source-matrix-scroll" role="region" aria-label="Evidence sources table" tabIndex={0}>
                 <table className="evidence-matrix-table">
                   <thead>
                     <tr>
-                      <th>Dimension</th>
-                      <th>Status</th>
-                      <th>Source</th>
-                      <th>Observed Evidence</th>
-                      <th>Interpretation Limitation</th>
+                      <th scope="col">Dimension</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Source</th>
+                      <th scope="col">Observed Evidence</th>
+                      <th scope="col">Interpretation Limitation</th>
                     </tr>
                   </thead>
                   <tbody>
                     <tr>
                       <td><span className="evidence-cat-tag">THERMAL</span></td>
-                      <td><span className="avail-pill yes">Available</span></td>
+                      <td><EvidenceStatus available={readTemporalNumber(brightnessSummary.avg) !== null || readTemporalNumber(frpSummary.avg) !== null} /></td>
                       <td>NASA FIRMS VIIRS</td>
                       <td>Brightness ({brightnessSummary.avg || "—"} K) · FRP ({frpSummary.avg || "—"} MW)</td>
                       <td><span className="limitation-text">Thermal radiance alone cannot verify physical flame vs. industrial stack.</span></td>
                     </tr>
                     <tr>
                       <td><span className="evidence-cat-tag">TEMPORAL</span></td>
-                      <td><span className="avail-pill yes">Available</span></td>
+                      <td><EvidenceStatus available={observations.some((item) => observationTimestamp(item) !== null)} /></td>
                       <td>FIRMS Revisit Passes</td>
                       <td>{eventMeta.persistence_days} days span · {observations.length} discrete satellite passes</td>
                       <td><span className="limitation-text">Polar-orbiting passes do not prove continuous burning between visits.</span></td>
                     </tr>
                     <tr>
                       <td><span className="evidence-cat-tag">GEOGRAPHIC</span></td>
-                      <td><span className="avail-pill yes">Available</span></td>
+                      <td><EvidenceStatus available={geoDomain !== "Unavailable"} /></td>
                       <td>NOAA GLOBE / Admin-1</td>
                       <td>Domain: {geoDomain} · State: {geoState}</td>
                       <td><span className="limitation-text">Coarse 1km mask does not identify micro-scale agricultural land plots.</span></td>
                     </tr>
                     <tr>
                       <td><span className="evidence-cat-tag">SPATIAL</span></td>
-                      <td><span className="avail-pill yes">Available</span></td>
+                      <td><EvidenceStatus available={Boolean(centroid)} /></td>
                       <td>VIIRS 375m Geolocation</td>
-                      <td>Centroid ({Number(centroid.latitude).toFixed(3)}°, {Number(centroid.longitude).toFixed(3)}°)</td>
+                      <td>Centroid ({centroidLabel})</td>
                       <td><span className="limitation-text">375m pixel footprint allows sub-pixel spatial displacement.</span></td>
                     </tr>
                     <tr>
                       <td><span className="evidence-cat-tag">FACILITY CONTEXT</span></td>
-                      <td><span className="avail-pill yes">Available</span></td>
+                      <td><EvidenceStatus available={Boolean(assets)} limited={Boolean(assets?.fallback)} /></td>
                       <td>OpenStreetMap / Overpass</td>
-                      <td>{assets?.counts?.industrial || 0} industrial · {assets?.counts?.power || 0} power within 5km</td>
+                      <td>{evaluationMeasure(evaluationAssetCount(assets, "industrial"))} industrial · {evaluationMeasure(evaluationAssetCount(assets, "power"))} power within 5 km</td>
                       <td><span className="limitation-text">Physical proximity indicates contextual presence, not emission causation.</span></td>
                     </tr>
                     <tr>
                       <td><span className="evidence-cat-tag">RISK HEURISTIC</span></td>
-                      <td><span className="avail-pill yes">Available</span></td>
+                      <td><EvidenceStatus available={readTemporalNumber(eventMeta.risk_score) !== null} /></td>
                       <td>AGNIVISION Engine</td>
-                      <td>Prototype Score: {eventMeta.risk_score} ({eventMeta.risk_level})</td>
+                      <td>Prototype score {evaluationMeasure(eventMeta.risk_score, "/ 100")}{eventMeta.risk_level ? " · " + eventMeta.risk_level : ""}</td>
                       <td><span className="limitation-text">Deterministic rule-based formula; not an empirical or ML prediction.</span></td>
                     </tr>
                     <tr>
@@ -2204,25 +1713,30 @@ export default function EventEvaluation({
                           "Historical baseline comparison unavailable"
                         )}
                       </td>
-                      <td><span className="limitation-text">Statistical comparison against 30-day baseline; does not prove cause or combustion type.</span></td>
+                      <td><span className="limitation-text">Statistical comparison against the reported reference period; does not prove cause or combustion type.</span></td>
                     </tr>
                   </tbody>
                 </table>
-              </div>
+                </div>
+              </details>
             </section>
           </div>
 
+          </section>
+          <section id="eval-assessments" className="eval-workstream" aria-labelledby="eval-assessments-title" tabIndex={-1}>
+            <h2 id="eval-assessments-title">Automated assessments</h2>
           {/* ROW 5: AI INTELLIGENCE — RANDOM FOREST CLASSIFICATION & MULTI-SOURCE ASSESSMENT */}
           <section className="eval-panel ai-intelligence-panel" id="ai-assessment-panel">
             <div className="eval-panel-header" id="ai-ml-panel">
               <h3>
-                <span className="panel-header-icon">🤖</span>
+                <span aria-hidden="true" className="panel-header-icon">🤖</span>
                 AI Intelligence — Random Forest Classification
               </h3>
               <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
                 <div style={{ display: "inline-flex", background: "rgba(15, 23, 42, 0.7)", borderRadius: "5px", padding: "2px", border: "1px solid rgba(148, 163, 184, 0.25)" }}>
                   <button
                     type="button"
+                    aria-pressed={selectedMlVersion === "v2"}
                     onClick={() => setSelectedMlVersion("v2")}
                     style={{
                       padding: "2px 8px",
@@ -2240,6 +1754,7 @@ export default function EventEvaluation({
                   </button>
                   <button
                     type="button"
+                    aria-pressed={selectedMlVersion === "v3"}
                     onClick={() => setSelectedMlVersion("v3")}
                     style={{
                       padding: "2px 8px",
@@ -2257,22 +1772,25 @@ export default function EventEvaluation({
                   </button>
                 </div>
                 <span className="panel-chip live">
-                  {isV3Model ? "RANDOM FOREST · V3 · 28 FEATURES · 6 CLASSES" : isV2Model ? "RANDOM FOREST · V2 · 28 FEATURES" : "RANDOM FOREST · V1 · 25 FEATURES"}
+                  {isV3Model ? "RANDOM FOREST · V3 · 28 FEATURES · 6 CLASSES" : "RANDOM FOREST · V2 · 28 FEATURES"}
                 </span>
-                <span className="panel-chip" style={{ background: "rgba(139, 92, 246, 0.15)", color: "#a78bfa", border: "1px solid rgba(139, 92, 246, 0.3)" }}>
-                  Active Inference Engine
-                </span>
+
               </div>
             </div>
 
+            <p className="eval-source-message" role="status">
+              <span>Configured model: {isV3Model ? "V3" : "V2"}. {modelStatus} {mlPredictionError}</span>
+              {mlSource && !exactPrediction && <span>Showing the selected model's prediction from event history.</span>}
+              {mlPredictionError && <button type="button" className="eval-page-btn" onClick={retryPrediction}>Retry model</button>}
+            </p>
+            {assessmentError && <p className="eval-source-message" role="status">
+              <span>Operational assessment unavailable. {assessmentError}</span>
+              <button type="button" className="eval-page-btn" onClick={retryAssessment}>Retry assessment</button>
+            </p>}
             {loadingAssessment && loadingMlPrediction ? (
               <div className="loading-state-box">
                 <div className="loading-spinner">⚙</div>
-                <span>Executing Random Forest inference ({isV3Model ? "V3 · 28 features · 6 classes" : isV2Model ? "V2 · 28 features" : "V1 · 25 features"}) & synthesizing multi-source evidence...</span>
-              </div>
-            ) : mlPredictionError && assessmentError ? (
-              <div className="eval-error-box">
-                <span>⚠</span> {mlPredictionError || assessmentError}
+                <span>Executing Random Forest inference ({isV3Model ? "V3 · 28 features · 6 classes" : "V2 · 28 features"}) & synthesizing multi-source evidence...</span>
               </div>
             ) : mlClass || assessmentData ? (
               <div className="ai-content-wrapper">
@@ -2285,16 +1803,16 @@ export default function EventEvaluation({
                   <div className="distinction-body">
                     <div className="distinction-item">
                       <span className="distinction-badge ml-tag">ML Classification</span>
-                      <span>
-                        Statistical source class prediction from the trained {featureCount}-feature Random Forest model ({isV3Model ? "V3 Candidate · 6 Classes" : isV2Model ? "V2 Candidate B · 4 Classes" : "V1 Production"}): (
+                      {mlSource ? <span>
+                        Statistical source class prediction from the {featureCount}-feature Random Forest model: (
                         <strong>{formatClassName(mlClass)}</strong>,{" "}
-                        {mlConfidence != null ? `${(mlConfidence * 100).toFixed(1)}%` : "N/A"}) based on thermal channels, persistence, Open-Meteo NWP weather, and static geospatial proximity context.
-                      </span>
+                        {confidence === null ? "Unavailable" : confidence + "%"}) based on thermal channels, persistence, Open-Meteo NWP weather, and static geospatial proximity context.
+                      </span> : <span>No prediction is available for the selected model.</span>}
                     </div>
                     <div className="distinction-item">
                       <span className="distinction-badge assessment-tag">Event Assessment</span>
                       <span>
-                        Operational evidence fusion combining the Random Forest prediction with multi-day revisit persistence, spatial bounds, historical anomalies, and OSM infrastructure proximity (
+                        Operational evidence fusion uses available inputs, including multi-day revisit persistence, spatial bounds, historical anomalies, OSM infrastructure proximity, and any model prediction (
                         <strong>{assessmentData?.assessment?.replace(/_/g, " ") || "Unavailable"}</strong>).
                       </span>
                     </div>
@@ -2316,7 +1834,7 @@ export default function EventEvaluation({
                     <div className="ai-subpanel-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px" }}>
                       <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
                         <h4>
-                          <span className="subpanel-icon">🌲</span>
+                          <span aria-hidden="true" className="subpanel-icon">🌲</span>
                           ML Classification
                         </h4>
                         <span className="ai-subchip active">
@@ -2327,7 +1845,8 @@ export default function EventEvaluation({
                         <span style={{ fontSize: "10px", fontWeight: 700, color: "#94a3b8", letterSpacing: "0.05em", marginRight: "2px" }}>MODEL:</span>
                         <button
                           type="button"
-                          onClick={() => setSelectedMlVersion("v2")}
+                          aria-pressed={selectedMlVersion === "v2"}
+                    onClick={() => setSelectedMlVersion("v2")}
                           style={{
                             padding: "3px 10px",
                             fontSize: "11px",
@@ -2346,7 +1865,8 @@ export default function EventEvaluation({
                         </button>
                         <button
                           type="button"
-                          onClick={() => setSelectedMlVersion("v3")}
+                          aria-pressed={selectedMlVersion === "v3"}
+                    onClick={() => setSelectedMlVersion("v3")}
                           style={{
                             padding: "3px 10px",
                             fontSize: "11px",
@@ -2378,7 +1898,7 @@ export default function EventEvaluation({
                         </div>
                         <div className="ai-conf-box">
                           <span className="ai-conf-val">
-                            {mlConfidence != null ? `${(mlConfidence * 100).toFixed(1)}%` : "N/A"}
+                            {confidence === null ? "Unavailable" : confidence + "%"}
                           </span>
                           <span className="ai-conf-label">ML Confidence</span>
                         </div>
@@ -2390,22 +1910,21 @@ export default function EventEvaluation({
                       <span className="eval-data-label">Class Probability Distribution</span>
                       <div className="ai-prob-list">
                         {(isV3Model ? CANONICAL_CLASSES_V3 : CANONICAL_CLASSES_V2).map((clsName) => {
-                          const prob = mlProbabilities?.[clsName] ?? 0;
-                          const pct = (prob * 100).toFixed(2);
+                          const pct = probabilityPercent(mlProbabilities?.[clsName], 2);
                           const isTop = clsName === mlClass;
                           return (
                             <div key={clsName} className={`ai-prob-row ${isTop ? "top-class" : ""}`}>
                               <div className="ai-prob-info">
                                 <span className="ai-prob-name">{formatClassName(clsName)}</span>
-                                <strong className="ai-prob-pct">{pct}%</strong>
+                                <strong className="ai-prob-pct">{pct === null ? "Unavailable" : pct + "%"}</strong>
                               </div>
-                              <div className="ai-prob-track">
+                              {pct !== null && <div className="ai-prob-track" aria-hidden="true">
                                 <div
                                   className={`ai-prob-fill class-${clsName.toLowerCase()}`}
                                   data-class={clsName}
-                                  style={{ width: `${Math.max(Number(pct), 2)}%` }}
+                                  style={{ width: pct + "%" }}
                                 />
-                              </div>
+                              </div>}
                             </div>
                           );
                         })}
@@ -2431,7 +1950,7 @@ export default function EventEvaluation({
                         <span>
                           {isV3Model ? (
                             <>
-                              <strong style={{ color: "#cbd5e1" }}>Note:</strong> V3 uses hierarchical six-class ML classification, including <code style={{ fontSize: "10.5px", background: "rgba(148, 163, 184, 0.12)", padding: "1px 4px", borderRadius: "3px", color: "#e2e8f0" }}>OTHER_THERMAL_EVENT</code> and <code style={{ fontSize: "10.5px", background: "rgba(148, 163, 184, 0.12)", padding: "1px 4px", borderRadius: "3px", color: "#e2e8f0" }}>UNKNOWN</code>.
+                              <strong style={{ color: "#cbd5e1" }}>Note:</strong> V3 uses a flat six-class Random Forest, including <code style={{ fontSize: "10.5px", background: "rgba(148, 163, 184, 0.12)", padding: "1px 4px", borderRadius: "3px", color: "#e2e8f0" }}>OTHER_THERMAL_EVENT</code> and <code style={{ fontSize: "10.5px", background: "rgba(148, 163, 184, 0.12)", padding: "1px 4px", borderRadius: "3px", color: "#e2e8f0" }}>UNKNOWN</code>.
                             </>
                           ) : (
                             <>
@@ -2452,17 +1971,17 @@ export default function EventEvaluation({
                           title="Inspect raw features supplied to Random Forest inference engine"
                         >
                           <span>{showMlFeatures ? "▼" : "▶"}</span>
-                          <span>{isV3Model ? "28-Feature Hierarchical Inference Vector" : "28-Feature Inference Vector"} ({showMlFeatures ? "Hide" : "Show"})</span>
+                          <span>28-Feature Inference Vector ({showMlFeatures ? "Hide" : "Show"})</span>
                         </button>
                         {showMlFeatures && (
                           <div style={{ overflowX: "auto", marginTop: "8px", maxHeight: "360px", overflowY: "auto" }}>
                             <table className="ai-features-table">
                               <thead>
                                 <tr>
-                                  <th>#</th>
-                                  <th>Feature</th>
-                                  <th>Value</th>
-                                  <th>Source / Description</th>
+                                  <th scope="col">#</th>
+                                  <th scope="col">Feature</th>
+                                  <th scope="col">Value</th>
+                                  <th scope="col">Source / Description</th>
                                 </tr>
                               </thead>
                               <tbody>
@@ -2532,7 +2051,7 @@ export default function EventEvaluation({
                   <div className="ai-subpanel assessment-subpanel">
                     <div className="ai-subpanel-header">
                       <h4>
-                        <span className="subpanel-icon">🛡</span>
+                        <span aria-hidden="true" className="subpanel-icon">🛡</span>
                         Multi-Source Event Assessment
                       </h4>
                       <span className="ai-subchip active">Evidence Fusion</span>
@@ -2548,7 +2067,7 @@ export default function EventEvaluation({
                           {assessmentData?.assessment?.replace(/_/g, " ") || "Assessment unavailable"}
                         </div>
                         <div className="ai-conf-box">
-                          <span className="ai-conf-val level">{assessmentData?.assessment_confidence || "MODERATE"}</span>
+                          <span className="ai-conf-val level">{assessmentData?.assessment_confidence || "Unavailable"}</span>
                           <span className="ai-conf-label">Confidence</span>
                         </div>
                       </div>
@@ -2579,13 +2098,13 @@ export default function EventEvaluation({
                     <div className="ai-evidence-tile">
                       <span className="tile-kicker">Observation Count</span>
                       <strong className="tile-val">
-                        {assessmentData?.evidence?.thermal?.observation_count || eventMeta.observation_count || 1} detections
+                        {evaluationMeasure(assessmentData?.evidence?.thermal?.observation_count, "detections")}
                       </strong>
                     </div>
                     <div className="ai-evidence-tile">
                       <span className="tile-kicker">Active Calendar Days</span>
                       <strong className="tile-val">
-                        {assessmentData?.evidence?.temporal?.distinct_days || eventMeta.persistence_days || 1} days
+                        {evaluationMeasure(assessmentData?.evidence?.temporal?.distinct_days, "days")}
                       </strong>
                     </div>
                     <div className="ai-evidence-tile">
@@ -2593,7 +2112,7 @@ export default function EventEvaluation({
                       <strong className="tile-val">
                         {assessmentData?.evidence?.temporal?.duration_hours != null
                           ? `${assessmentData.evidence.temporal.duration_hours} h`
-                          : `${((eventMeta.persistence_days || 1) - 1) * 24} h`}
+                          : "Unavailable"}
                       </strong>
                     </div>
                     <div className="ai-evidence-tile">
@@ -2601,7 +2120,7 @@ export default function EventEvaluation({
                       <strong className="tile-val highlight-frp">
                         {assessmentData?.evidence?.thermal?.max_frp_mw != null
                           ? `${assessmentData.evidence.thermal.max_frp_mw} MW`
-                          : `${eventMeta.frp_summary?.max || "N/A"} MW`}
+                          : "Unavailable"}
                       </strong>
                     </div>
                     <div className="ai-evidence-tile">
@@ -2609,7 +2128,7 @@ export default function EventEvaluation({
                       <strong className="tile-val">
                         {assessmentData?.evidence?.thermal?.mean_frp_mw != null
                           ? `${assessmentData.evidence.thermal.mean_frp_mw} MW`
-                          : `${eventMeta.frp_summary?.mean || "N/A"} MW`}
+                          : "Unavailable"}
                       </strong>
                     </div>
                     <div className="ai-evidence-tile">
@@ -2617,7 +2136,7 @@ export default function EventEvaluation({
                       <strong className="tile-val">
                         {assessmentData?.evidence?.thermal?.max_brightness_k != null
                           ? `${assessmentData.evidence.thermal.max_brightness_k} K`
-                          : `${eventMeta.brightness_summary?.max || "N/A"} K`}
+                          : "Unavailable"}
                       </strong>
                     </div>
                     <div className="ai-evidence-tile">
@@ -2631,7 +2150,7 @@ export default function EventEvaluation({
                       <strong className="tile-val">
                         {assessmentData?.evidence?.osm_context?.total_infrastructure_count != null
                           ? `${assessmentData.evidence.osm_context.total_infrastructure_count} facilities`
-                          : "0 facilities"}
+                          : "Unavailable"}
                       </strong>
                     </div>
                     <div className="ai-evidence-tile">
@@ -2654,7 +2173,7 @@ export default function EventEvaluation({
             <section className="eval-panel">
               <div className="eval-panel-header">
                 <h3>
-                  <span className="panel-header-icon">⚖</span>
+                  <span aria-hidden="true" className="panel-header-icon">⚖</span>
                   Classification Assessment
                 </h3>
                 <span className="panel-chip live">
@@ -2666,7 +2185,7 @@ export default function EventEvaluation({
                 <div className="loading-state-box">Evaluating multi-source evidence against classification rules...</div>
               ) : classificationError ? (
                 <div className="eval-error-box">
-                  <span>⚠</span> {classificationError}
+                  <span>⚠</span> {classificationError} <button type="button" className="eval-page-btn" onClick={retryClassification}>Retry classification</button>
                 </div>
               ) : classificationData ? (
                 <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
@@ -2686,7 +2205,7 @@ export default function EventEvaluation({
                         Evaluated: {classificationData.evaluated_at_utc ? formatIsoDateTime(classificationData.evaluated_at_utc) : "Unavailable"}
                       </span>
                       <span className="eval-subtext-muted" style={{ display: "block", fontSize: "11px", marginTop: "2px" }}>
-                        Deterministic rules; trained Random Forest ML active in AI section above.
+                        This assessment uses deterministic rules. The ML section shows the selected model's inference status.
                       </span>
                     </div>
                   </div>
@@ -2749,7 +2268,7 @@ export default function EventEvaluation({
             <section className="eval-panel">
               <div className="eval-panel-header">
                 <h3>
-                  <span className="panel-header-icon">🔍</span>
+                  <span aria-hidden="true" className="panel-header-icon">🔍</span>
                   Alternative Explanations & Competing Hypotheses
                 </h3>
                 <span className="panel-chip live">Hypothesis Evaluation</span>
@@ -2790,13 +2309,14 @@ export default function EventEvaluation({
           </div>
 
           {/* BOTTOM: HUMAN VERIFICATION & ANALYST WORKFLOW (Step 9) */}
-          <section className="human-verification-station">
+          </section>
+          <section className="human-verification-station" id="eval-review" aria-labelledby="eval-review-title" tabIndex={-1}>
             <div className="station-header">
               <div>
-                <h3>
+                <h2 id="eval-review-title">
                   <span style={{ color: "#10b981" }}>✓</span>
                   Human Verification & Analyst Review Station
-                </h3>
+                </h2>
                 <p className="station-subtext">
                   Operator-in-the-loop review station. Records human verification decisions via <code>/verify-event</code> without mutating raw FIRMS observations or automated classification engines.
                 </p>
@@ -2818,7 +2338,7 @@ export default function EventEvaluation({
             <div className="verif-independence-callout">
               <div className="independence-badge">AI OUTPUT ≠ HUMAN VERIFICATION</div>
               <p className="independence-text">
-                The analyst provides an independent ground-truth verification label. AI classifications and operational assessments are decision-support aids only; they do not dictate or auto-convert human verification.
+                The analyst provides an independent verification label. AI classifications and operational assessments are decision-support aids only; they do not dictate or auto-convert human verification.
               </p>
             </div>
 
@@ -2831,7 +2351,7 @@ export default function EventEvaluation({
                     {mlClass || "Unavailable"}
                   </span>
                   <span className="contrast-sub">
-                    Confidence: <strong>{mlConfidence != null ? `${(mlConfidence * 100).toFixed(1)}%` : "N/A"}</strong>
+                    Confidence: <strong>{confidence === null ? "Unavailable" : confidence + "%"}</strong>
                   </span>
                 </div>
               </div>
@@ -2843,7 +2363,7 @@ export default function EventEvaluation({
                     {assessmentData?.assessment?.replace(/_/g, " ") || "Unavailable"}
                   </span>
                   <span className="contrast-sub">
-                    Confidence: <strong>{assessmentData?.assessment_confidence || "MODERATE"}</strong>
+                    Confidence: <strong>{assessmentData?.assessment_confidence || "Unavailable"}</strong>
                   </span>
                 </div>
               </div>
@@ -2864,13 +2384,13 @@ export default function EventEvaluation({
             </div>
 
             {verifSuccessMsg && (
-              <div className="verif-success-banner">
+              <div className="verif-success-banner" role="status">
                 <span>✓</span> {verifSuccessMsg}
               </div>
             )}
 
             {verifErrorMsg && (
-              <div className="eval-error-card" style={{ padding: "10px 14px" }}>
+              <div className="eval-error-card" role="alert" style={{ padding: "10px 14px" }}>
                 <span>⚠</span> {verifErrorMsg}
                 {verificationConflict && !verifyBlock && !readBlock && (
                   <button type="button" className="update-verif-btn" onClick={openSavedVerification}
@@ -2943,6 +2463,7 @@ export default function EventEvaluation({
                       key={opt.id}
                       type="button"
                       className={`label-option-btn ${selectedLabel === opt.id ? "selected" : ""}`}
+                      aria-pressed={selectedLabel === opt.id}
                       onClick={() => setSelectedLabel(opt.id)}
                     >
                       <span className="label-btn-title">{opt.title}</span>
@@ -2953,43 +2474,32 @@ export default function EventEvaluation({
 
                 <div>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "6px" }}>
-                    <label className="eval-data-label" style={{ margin: 0 }}>
+                    <label htmlFor="eval-analyst-notes" className="eval-data-label" style={{ margin: 0 }}>
                       Analyst Rationale / Verification Notes:
                     </label>
                     <span style={{ fontSize: "11px", color: analystNotes.length > 1800 ? "#f59e0b" : "#64748b" }}>
                       {analystNotes.length} / 2000 chars
                     </span>
                   </div>
-                  <textarea
+                  <textarea id="eval-analyst-notes" className="eval-notes-input"
                     value={analystNotes}
                     maxLength={2000}
                     onChange={(e) => setAnalystNotes(e.target.value)}
                     placeholder="Record operational context, visual satellite confirmation, facility proximity notes, or rationale..."
                     rows={3}
-                    style={{
-                      width: "100%",
-                      background: "#141d30",
-                      border: "1px solid #334155",
-                      borderRadius: "6px",
-                      padding: "10px 14px",
-                      color: "#f8fafc",
-                      fontSize: "13px",
-                      outline: "none",
-                      boxSizing: "border-box",
-                      fontFamily: "inherit"
-                    }}
                   />
                 </div>
 
                 <div className="submit-verification-row">
                   <div style={{ fontSize: "12px", color: "#94a3b8" }}>
-                    Target Centroid: <strong>{Number(centroid.latitude).toFixed(5)}°, {Number(centroid.longitude).toFixed(5)}°</strong> ({geoState}) · Event: <strong>{selectedEventId}</strong>
+                    Target Centroid: <strong>{centroidLabel}</strong> ({geoState}) · Event: <strong>{selectedEventId}</strong>
                   </div>
 
+                  {!centroid && <p className="eval-muted">A confirmed centroid is required to save a decision.</p>}
                   <button
                     type="submit"
                     className="submit-verif-btn"
-                    disabled={submittingVerif || verificationConflict}
+                    disabled={submittingVerif || verificationConflict || !centroid}
                   >
                     {`Review & Confirm Verification (${selectedLabel})`}
                   </button>
@@ -2999,16 +2509,19 @@ export default function EventEvaluation({
 
             {/* Confirmation Modal Overlay */}
             {showConfirmModal === selectedEventId && !verifyBlock && (!existingVerification || editing) && (
-              <div className="verif-modal-backdrop" onClick={() => !submittingVerif && setShowConfirmModal(false)}>
-                <div className="verif-modal-content" onClick={(e) => e.stopPropagation()}>
+              <dialog ref={confirmDialog} className="verif-modal-content" aria-labelledby="eval-confirm-title"
+                onCancel={(event) => { event.preventDefault(); if (!submittingVerif) setShowConfirmModal(false); }}
+                onClick={(event) => { if (event.target === event.currentTarget && !submittingVerif) setShowConfirmModal(false); }}>
                   <div className="verif-modal-header">
                     <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                       <span style={{ color: "#10b981", fontSize: "18px" }}>✓</span>
-                      <h3>Confirm Human Verification</h3>
+                      <h3 id="eval-confirm-title">Confirm analyst decision</h3>
                     </div>
                     <button
                       type="button"
                       className="verif-modal-close"
+                      aria-label="Close confirmation"
+                      disabled={submittingVerif}
                       onClick={() => !submittingVerif && setShowConfirmModal(false)}
                     >
                       ✕
@@ -3025,19 +2538,19 @@ export default function EventEvaluation({
                         <span className="verif-cell-label">AI CLASSIFICATION (ML)</span>
                         <div className="verif-cell-value ml-val">
                           {mlClass || "Unavailable"}
-                          <span className="verif-cell-sub">({mlConfidence != null ? `${(mlConfidence * 100).toFixed(1)}%` : "N/A"})</span>
+                          <span className="verif-cell-sub">({confidence === null ? "Unavailable" : confidence + "%"})</span>
                         </div>
                       </div>
                       <div className="verif-modal-cell">
                         <span className="verif-cell-label">AI EVENT ASSESSMENT</span>
                         <div className="verif-cell-value assessment-val">
                           {assessmentData?.assessment?.replace(/_/g, " ") || "Unavailable"}
-                          <span className="verif-cell-sub">({assessmentData?.assessment_confidence || "MODERATE"})</span>
+                          <span className="verif-cell-sub">({assessmentData?.assessment_confidence || "Unavailable"})</span>
                         </div>
                       </div>
                       <div className="verif-modal-arrow">➔</div>
                       <div className="verif-modal-cell">
-                        <span className="verif-cell-label">INDEPENDENT HUMAN GROUND TRUTH</span>
+                        <span className="verif-cell-label">INDEPENDENT ANALYST LABEL</span>
                         <div className="verif-cell-value human-val">
                           {selectedLabel}
                         </div>
@@ -3075,8 +2588,7 @@ export default function EventEvaluation({
                       {submittingVerif ? "Recording Decision..." : "Confirm & Record Decision"}
                     </button>
                   </div>
-                </div>
-              </div>
+              </dialog>
             )}
           </section>
 
@@ -3095,7 +2607,7 @@ export default function EventEvaluation({
           </footer>
         </>
       )}
-    </div>
+    </main>
   );
 }
 

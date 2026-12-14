@@ -81,7 +81,7 @@ class TestRouteAuthorization(unittest.TestCase):
 
         self.enterContext(patch.object(main, "VERIFICATION_FILE", str(self.verification_file)))
         self.enterContext(patch.dict(os.environ, {"AGNI_VERIFIED_EVENTS_PATH": str(self.verification_file)}))
-        self.original_records = [{"event_id": EVENT_ID, "verified": True, "label": "UNKNOWN", "notes": "Existing note"}]
+        self.original_records = [{"dataset": "india", "event_id": EVENT_ID, "verified": True, "label": "UNKNOWN", "notes": "Existing note"}]
         main.save_verified_events(self.original_records)
         self.original_verification = self.verification_file.read_bytes(), self.verification_file.stat().st_mtime_ns
         self.persistence = self.enterContext(patch.object(main, "save_verified_events", wraps=main.save_verified_events))
@@ -94,7 +94,8 @@ class TestRouteAuthorization(unittest.TestCase):
             "centroid": {"latitude": 23.7, "longitude": 86.4},
             "classification": "UNKNOWN",
         }
-        demo_cache = {"timestamp": 0, "events": [event], "fires": []}
+        demo_event = {**event, "centroid": {"latitude": 22.4, "longitude": 87.2}}
+        demo_cache = {"timestamp": 0, "events": [demo_event], "fires": []}
         india_cache = {"timestamp": 0, "events": [event], "fires": []}
         self.enterContext(patch.object(main, "DEMO_EVENTS_CACHE", demo_cache))
         self.enterContext(patch.object(main, "EVENTS_CACHE", demo_cache))
@@ -209,7 +210,7 @@ class TestRouteAuthorization(unittest.TestCase):
         self.assertEqual(data["event_id"], EVENT_ID)
         self.assertEqual(data["label"], "INDUSTRIAL_HEAT")
         self.assertTrue(data["replaced_existing"])
-        self.lookup.assert_called_once_with(EVENT_ID, mode=None)
+        self.lookup.assert_called_once_with(EVENT_ID, mode="india")
         self.persistence.assert_called_once_with(main.VERIFIED_EVENTS)
         records = json.loads(self.verification_file.read_text(encoding="utf-8"))
         details = self.client.get(VERIFICATION_DETAILS, headers=self.identity.headers("verification:read"))
@@ -225,16 +226,83 @@ class TestRouteAuthorization(unittest.TestCase):
         self.assertEqual(records[0]["event"]["latitude"], 23.7)
         self.assertEqual(records[0]["event"]["longitude"], 86.4)
 
-    def read_verification(self, subject=ANALYSTS[0]):
+    def read_verification(self, subject=ANALYSTS[0], mode="india"):
         return self.client.get(
-            VERIFICATION_DETAILS, headers=self.identity.headers("verification:read", subject=subject)
+            VERIFICATION_DETAILS, params={"mode": mode}, headers=self.identity.headers("verification:read", subject=subject)
         ).raise_for_status().json()
 
-    def write_verification(self, revision, notes, label, subject=ANALYSTS[0]):
+    def write_verification(self, revision, notes, label, subject=ANALYSTS[0], mode="india"):
         return self.client.post(
-            VERIFY, json={**VERIFY_PAYLOAD, "expected_revision": revision, "label": label, "notes": notes},
+            VERIFY, json={**VERIFY_PAYLOAD, "expected_revision": revision, "label": label, "notes": notes, "mode": mode},
             headers=self.identity.headers("verification:write", subject=subject),
         )
+
+    def test_same_event_id_has_independent_decisions_and_revisions_in_both_datasets(self):
+        india = self.read_verification()
+        self.assertFalse(self.read_verification(mode="demo")["verified"])
+        self.assert_verification_conflict(self.write_verification(india["revision"], "Wrong dataset", "ACTIVE_FIRE", mode="east"), "missing")
+        demo = self.write_verification(None, "Demo decision", "INDUSTRIAL_HEAT", mode="demo")
+        self.assertEqual(demo.status_code, 200)
+        self.assertFalse(demo.json()["replaced_existing"])
+        self.assertEqual(demo.json()["dataset_count"], 1)
+        india_update = self.write_verification(india["revision"], "India decision", "ACTIVE_FIRE", mode="all_india")
+        self.assertEqual(india_update.status_code, 200)
+
+        saved = self.file_state(self.verification_file)
+        self.assert_verification_conflict(self.write_verification(demo.json()["revision"], "Wrong revision", "UNKNOWN"), "stale")
+        self.assert_verification_conflict(self.write_verification(india["revision"], "Stale revision", "UNKNOWN"), "stale")
+        self.assert_verification_conflict(self.write_verification(None, "Duplicate demo", "UNKNOWN", mode="demo"), "already_exists")
+        self.assertEqual(self.file_state(self.verification_file), saved)
+
+        main._initialize_verification_store()
+        reader = self.identity.headers("verification:read")
+        for mode, label, notes, latitude in (
+            ("india", "ACTIVE_FIRE", "India decision", 23.7),
+            ("eastern_india", "INDUSTRIAL_HEAT", "Demo decision", 22.4),
+        ):
+            with self.subTest(mode=mode):
+                record = self.read_verification(mode=mode)
+                self.assertEqual(record["notes"], notes)
+                self.assertEqual(record["record"]["dataset"], mode)
+                self.assertEqual(record["record"]["event"]["latitude"], latitude)
+                status = self.client.get(VERIFICATION_STATUS, params={"mode": mode}).json()
+                self.assertEqual(status["label"], label)
+                self.assertNotIn("notes", status)
+                summary = self.client.get("/verified-events", params={"mode": mode}).json()
+                self.assertEqual([item["label"] for item in summary["events"]], [label])
+                export = self.client.get(DATASET, params={"mode": mode}, headers=reader).json()
+                self.assertEqual([item["dataset"] for item in export["records"]], [mode])
+        self.assertEqual(self.file_state(self.verification_file), saved)
+
+    def test_unassigned_legacy_decision_remains_in_protected_inventory(self):
+        legacy = {"event_id": EVENT_ID, "label": "UNKNOWN", "notes": "Dataset needs owner review"}
+        self.verification_file.write_text(json.dumps([legacy]), encoding="utf-8")
+        main._initialize_verification_store()
+        reader = self.identity.headers("verification:read")
+        record = self.client.get(DATASET, headers=reader).json()["records"][0]
+        self.assertEqual(record["notes"], legacy["notes"])
+        self.assertNotIn("dataset", record)
+        for mode in ("india", "eastern_india"):
+            self.assertFalse(self.read_verification(mode=mode)["verified"])
+            self.assertEqual(self.client.get("/verified-events", params={"mode": mode}).json()["events"], [])
+            self.assert_verification_conflict(self.write_verification(record["revision"], "Unsafe reassignment", "UNKNOWN", mode=mode), "missing")
+        created = self.write_verification(None, "New India decision", "ACTIVE_FIRE")
+        self.assertEqual(created.status_code, 200)
+        self.assertEqual(self.client.get(DATASET, headers=reader).json()["records"][0], record)
+
+    def test_explicit_event_links_never_resolve_the_other_datasets_landmark(self):
+        landmark = "EVT-000029"
+        for cache in (main.DEMO_EVENTS_CACHE, main.INDIA_EVENTS_CACHE):
+            cache["events"][0]["event_id"] = landmark
+        path = f"/events/{landmark}/verification"
+        self.assertEqual(main.find_event(landmark, mode="india")["centroid"]["latitude"], 23.7)
+        self.assertEqual(main.find_event(landmark)["centroid"]["latitude"], 22.4)
+        main.INDIA_EVENTS_CACHE["events"] = [{"event_id": EVENT_ID}]
+        self.assertEqual(self.client.get(path, params={"mode": "india"}).status_code, 404)
+        self.assertEqual(self.client.get(path, params={"mode": "demo"}).status_code, 200)
+        self.assertEqual(self.client.get(path, params={"mode": "unknown"}).status_code, 400)
+        self.assertEqual(self.write_verification(None, "Invalid dataset", "ACTIVE_FIRE", mode="unknown").status_code, 400)
+        self.persistence.assert_not_called()
 
     def file_state(self, path):
         return path.read_bytes(), path.stat().st_mtime_ns
@@ -523,6 +591,7 @@ class TestRouteAuthorization(unittest.TestCase):
 
     def test_public_projections_and_authorized_details_share_the_same_record(self):
         record = {
+            "dataset": "india",
             "event_id": EVENT_ID,
             "label": "INDUSTRIAL_HEAT",
             "verified": True,
@@ -585,6 +654,7 @@ class TestRouteAuthorization(unittest.TestCase):
     def test_public_summary_projects_legacy_records_and_rejects_nested_field_values(self):
         private = {"analyst_notes": "Synthetic private review"}
         legacy_record = {
+            "dataset": "india",
             "features": {"event_id": EVENT_ID, **private},
             "label": "UNKNOWN",
             "verified_at": private,

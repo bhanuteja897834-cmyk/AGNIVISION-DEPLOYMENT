@@ -18,7 +18,6 @@ from fastapi.testclient import TestClient
 
 try:
     import backend.main as main_module
-    from backend.event_engine import build_event_object
     import backend.weather_service as weather_module
     import backend.ml_model as ml_module
     from backend.event_assessment import (
@@ -32,7 +31,6 @@ try:
     )
 except ModuleNotFoundError:
     import main as main_module
-    from event_engine import build_event_object
     import weather_service as weather_module
     import ml_model as ml_module
     from event_assessment import (
@@ -141,44 +139,14 @@ class TestEventAssessment(unittest.TestCase):
         self.assertIn("crop", res["explanation"].lower())
 
     def test_04_assess_evt_000230(self):
-        """EVT-000230: Peak FRP of 6.6 MW warrants HIGH_PRIORITY."""
+        """EVT-000230: Peak FRP of 6.6 MW (> 5.0 MW threshold) warrants HIGH_PRIORITY."""
+        ev = find_event("EVT-000230")
+        self.assertIsNotNone(ev)
+        res = assess_event(ev, baseline_manager=self.mgr)
 
-        observation = {
-            "event_id": "EVT-000230",
-            "latitude": 23.0,
-            "longitude": 85.0,
-            "brightness": 330.0,
-            "bright_ti4": 330.0,
-            "bright_ti5": 290.0,
-            "frp": 6.6,
-            "acq_date": "2026-09-20",
-            "acq_time": "1200",
-            "daynight": "D",
-            "confidence": "nominal",
-            "state": "Jharkhand",
-        }
-
-        event = build_event_object(
-            "EVT-000230", [observation], is_singleton=True
-        )
-
-        events = main_module.INDIA_EVENTS_CACHE["events"]
-        fires = main_module.INDIA_EVENTS_CACHE["fires"]
-
-        events.append(event)
-        fires.append(observation)
-        try:
-            ev = find_event("EVT-000230")
-            self.assertIsNotNone(ev)
-
-            res = assess_event(ev, baseline_manager=self.mgr)
-
-            self.assertEqual(res["event_id"], "EVT-000230")
-            self.assertEqual(res["assessment"], ASSESSMENT_HIGH_PRIORITY)
-            self.assertIn("peak frp", res["explanation"].lower())
-        finally:
-            events.remove(event)
-            fires.remove(observation)
+        self.assertEqual(res["event_id"], "EVT-000230")
+        self.assertEqual(res["assessment"], ASSESSMENT_HIGH_PRIORITY)
+        self.assertIn("peak frp", res["explanation"].lower())
 
     def test_05_low_confidence_anomaly(self):
         """Marginal single-pass detection with low FRP (< 2.0 MW) is LOW_CONFIDENCE_THERMAL_ANOMALY."""

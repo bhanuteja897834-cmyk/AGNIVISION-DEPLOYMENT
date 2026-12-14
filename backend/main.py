@@ -247,7 +247,10 @@ def sync_fresh_firms_events(
     db = firms_db if db is None else db
     _ensure_events_cache()
     with EVENTS_CACHE_LOCK:
-        india_events = INDIA_EVENTS_CACHE.get("events") or []
+        india_events = INDIA_EVENTS_CACHE.get("events")
+        if not india_events:
+            logger.warning("[EVENT_ENGINE] sync_fresh_firms_events aborted: INDIA_EVENTS_CACHE is empty.")
+            return 0
         try:
             # Scalable Pipeline: query records requiring association (WHERE event_id IS NULL)
             # and process them in bounded batches until all unassociated records are associated
@@ -345,44 +348,21 @@ def sync_fresh_firms_events(
 
 
 def find_event(clean_id: str, mode: Optional[str] = None) -> Optional[dict]:
-    """
-    Finds a persistent thermal event by event_id across active or demo data modes.
-    Guarantees that demo landmark events (EVT-000029, EVT-000001, EVT-000002) remain 100% stable,
-    while authentic India-wide events (EVT-000001..EVT-000989) are fully accessible.
-    """
+    """Resolve explicit dataset links within that dataset. Unscoped links remain demo-first."""
     _ensure_events_cache()
     sel_mode = (mode or "").strip().lower()
+    demo = sel_mode in ("eastern_india", "demo", "east")
+    india = sel_mode in ("india", "all_india")
 
     with EVENTS_CACHE_LOCK:
-        # Landmark EVT-000029 (Dhanbad Coal Belt, 133 observations) is the authoritative human-verified
-        # landmark preserved with 133 observations across all modes
-        if clean_id == "EVT-000029":
-            for ev in DEMO_EVENTS_CACHE.get("events") or []:
-                if ev.get("event_id") == "EVT-000029":
-                    return ev
+        caches = (DEMO_EVENTS_CACHE,) if demo else (INDIA_EVENTS_CACHE,) if india else (DEMO_EVENTS_CACHE, INDIA_EVENTS_CACHE)
+        for cache in caches:
+            for event in cache.get("events") or []:
+                if event.get("event_id") == clean_id:
+                    return event
 
-        if sel_mode in ("eastern_india", "demo", "east"):
-            for ev in DEMO_EVENTS_CACHE.get("events") or []:
-                if ev.get("event_id") == clean_id:
-                    return ev
-
-        elif sel_mode in ("india", "all_india"):
-            for ev in INDIA_EVENTS_CACHE.get("events") or []:
-                if ev.get("event_id") == clean_id:
-                    return ev
-            # Fallback to demo cache if not found in India cache
-            for ev in DEMO_EVENTS_CACHE.get("events") or []:
-                if ev.get("event_id") == clean_id:
-                    return ev
-
-        else:
-            # Mode unspecified:
-            for ev in DEMO_EVENTS_CACHE.get("events") or []:
-                if ev.get("event_id") == clean_id:
-                    return ev
-            for ev in INDIA_EVENTS_CACHE.get("events") or []:
-                if ev.get("event_id") == clean_id:
-                    return ev
+    if demo:
+        return None
 
     # 3. SQLite Fallback: Reconstruct on-demand if observations exist in firms_db
     try:
@@ -475,7 +455,7 @@ app.add_middleware(
 @app.get("/health")
 def health_check():
     """Lightweight health check for reverse proxy probes (Railway/Docker)."""
-    return {"status": "ok", "service": "agnivision-backend", "timestamp": time.time()}
+    return {"status": "ok", "scope": "process_liveness", "service": "agnivision-backend", "timestamp": time.time()}
 
 
 _MAINTENANCE_LOCK = threading.Lock()
@@ -819,18 +799,28 @@ def _verification_event_id(record):
     return record.get("event_id") or (record.get("features") or {}).get("event_id")
 
 
-def _verification_write_index(event_id, latitude, longitude, acq_date, acq_time):
-    records = _require_verification_store()
-    # An exact event ID wins over any historical coordinate-only match.
-    if event_id:
-        for index, record in enumerate(records):
-            existing_id = _verification_event_id(record)
-            if existing_id and existing_id.strip().upper() == event_id:
-                return index
+def _verification_dataset(mode):
+    if mode is None:
+        return "india"
+    mode = mode.strip().lower() if isinstance(mode, str) else ""
+    if mode in ("india", "all_india"):
+        return "india"
+    if mode in ("eastern_india", "demo", "east"):
+        return "eastern_india"
+    raise HTTPException(status_code=400, detail="Unknown verification dataset. Use india or eastern_india.")
 
+
+def _verification_write_index(dataset, event_id, latitude, longitude, acq_date, acq_time):
+    records = _require_verification_store()
     for index, record in enumerate(records):
-        if event_id and _verification_event_id(record):
+        if record.get("dataset") != dataset:
             continue
+        existing_id = _verification_event_id(record)
+        if event_id or existing_id:
+            if event_id and existing_id and existing_id.strip().upper() == event_id:
+                return index
+            continue
+        # Preserve coordinate-only edits within the same dataset and acquisition.
         event = record.get("event") or {}
         old_lat = _verification_coordinate(event.get("latitude"), 90)
         old_lon = _verification_coordinate(event.get("longitude"), 180)
@@ -917,24 +907,28 @@ def _public_verification_summary(record):
 
 
 @app.get("/verified-events")
-def get_verified_events():
-    """List the public summaries for human-verified thermal events."""
+def get_verified_events(mode: Optional[str] = None):
+    """List the public verification summaries for the selected dataset."""
+    dataset = _verification_dataset(mode)
     with VERIFICATION_LOCK:
-        events = [_public_verification_summary(record) for record in _require_verification_store()]
+        events = [_public_verification_summary(record) for record in _require_verification_store()
+                  if record.get("dataset") == dataset]
 
     return {"ok": True, "count": len(events), "events": events}
 
 
 @app.get("/verified-events/dataset", dependencies=[Depends(require_permission("verification:read"))])
-def get_verified_dataset(response: Response):
+def get_verified_dataset(response: Response, mode: Optional[str] = None):
     """
     Step 5: Dedicated read-only ground-truth dataset endpoint for future model evaluation.
     Does NOT train or modify records.
     Segregates records with complete AI snapshots vs historical/incomplete records.
     """
+    dataset = _verification_dataset(mode) if mode is not None else None
     response.headers["Cache-Control"] = "private, no-store"
     with VERIFICATION_LOCK:
-        records = [dict(r, revision=_verification_revision(r)) for r in _require_verification_store()]
+        records = [dict(r, revision=_verification_revision(r)) for r in _require_verification_store()
+                   if dataset is None or r.get("dataset") == dataset]
 
     total = len(records)
     complete_ai = [r for r in records if r.get("ai_snapshot_available") is True]
@@ -997,14 +991,18 @@ def verify_event(
             }
         )
 
-    # Extract event_id if provided
-    raw_event_id = payload.get("event_id") or payload.get("features", {}).get("event_id")
+    dataset = _verification_dataset(payload.get("mode"))
+    features = payload.get("features", {})
+    if not isinstance(features, dict):
+        raise HTTPException(status_code=400, detail="features must be an object")
+
+    raw_event_id = payload.get("event_id") or features.get("event_id")
     clean_id = str(raw_event_id).strip().upper() if raw_event_id else None
 
     # If event_id is specified, validate that it exists
     target_event = None
     if clean_id:
-        target_event = find_event(clean_id, mode=payload.get("mode"))
+        target_event = find_event(clean_id, mode=dataset)
         if not target_event:
             raise HTTPException(
                 status_code=404,
@@ -1034,13 +1032,6 @@ def verify_event(
             detail="latitude and longitude must be valid numbers"
         )
 
-    features = payload.get("features", {})
-    if not isinstance(features, dict):
-        raise HTTPException(
-            status_code=400,
-            detail="features must be an object"
-        )
-
     if "expected_revision" not in payload:
         raise HTTPException(
             status_code=428,
@@ -1055,7 +1046,7 @@ def verify_event(
             status_code=400,
             detail={"code": "invalid_verification_revision", "message": "Invalid verification revision."},
         )
-    write_key = (clean_id, latitude, longitude, payload.get("acq_date"), payload.get("acq_time"))
+    write_key = (dataset, clean_id, latitude, longitude, payload.get("acq_date"), payload.get("acq_time"))
     with VERIFICATION_LOCK:
         _check_verification_precondition(expected_revision, _verification_write_index(*write_key))
 
@@ -1157,6 +1148,7 @@ def verify_event(
         if replaced_index != -1:
             old_rec = VERIFIED_EVENTS[replaced_index]
             record = {
+                "dataset": dataset,
                 "event_id": clean_id or old_rec.get("event_id"),
                 "revision": revision,
                 "label": label,
@@ -1182,6 +1174,7 @@ def verify_event(
             replaced = True
         else:
             record = {
+                "dataset": dataset,
                 "event_id": clean_id,
                 "revision": revision,
                 "label": label,
@@ -1208,7 +1201,7 @@ def verify_event(
 
         save_verified_events(next_records)
         VERIFIED_EVENTS[:] = next_records
-        dataset_count = len(next_records)
+        dataset_count = sum(record.get("dataset") == dataset for record in next_records)
 
     response.headers["Cache-Control"] = "private, no-store"
     return {
@@ -1229,8 +1222,8 @@ def _find_event_verification(event_id: str, mode: Optional[str]):
         _require_verification_store()
 
     clean_id = event_id.strip().upper()
-    target_event = find_event(clean_id, mode=mode)
-    if not target_event:
+    dataset = _verification_dataset(mode)
+    if not find_event(clean_id, mode=dataset):
         raise HTTPException(
             status_code=404,
             detail=f"Persistent thermal event '{clean_id}' not found."
@@ -1239,22 +1232,13 @@ def _find_event_verification(event_id: str, mode: Optional[str]):
     with VERIFICATION_LOCK:
         records = _require_verification_store()
         for rec in records:
+            if rec.get("dataset") != dataset:
+                continue
             record_id = _verification_event_id(rec)
             if record_id and record_id.strip().upper() == clean_id:
                 return clean_id, rec
 
-        matching_rec = None
-        for rec in records:
-            if not _verification_event_id(rec):
-                c = target_event.get("centroid") or {}
-                e_lat = rec.get("event", {}).get("latitude")
-                e_lon = rec.get("event", {}).get("longitude")
-                if e_lat is not None and e_lon is not None and c.get("latitude") is not None:
-                    if abs(float(e_lat) - float(c["latitude"])) < 0.03 and abs(float(e_lon) - float(c["longitude"])) < 0.03:
-                        matching_rec = rec
-                        break
-
-    return clean_id, matching_rec
+    return clean_id, None
 
 
 def _public_verification_status(event_id, record):
@@ -1807,7 +1791,7 @@ def get_event_by_id(event_id: str, mode: Optional[str] = None):
         )
         if ml_model_service.is_ready("v2"):
             event_copy["ml_prediction_v2"] = ml_model_service.predict_event(target_event, model_version="v2")
-        if ml_model_service.is_ready("v3"):
+        if ml_model_service.is_ready("v3", flat_v3=True):
             event_copy["ml_prediction_v3"] = ml_model_service.predict_event(target_event, model_version="v3")
     except Exception as e:
         logger.warning(f"[ML_MODEL] Could not compute ML prediction for event {clean_id}: {e}")

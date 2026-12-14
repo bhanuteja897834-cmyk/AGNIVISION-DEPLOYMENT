@@ -29,12 +29,6 @@ from historical_baseline import (
     MONITORING_REGION,
     TARGET_BASELINE_DAYS
 )
-import main
-
-
-from isolated_backend import module_fixture
-
-setUpModule, tearDownModule = module_fixture(main)
 
 
 class TestHistoricalBaseline(unittest.TestCase):

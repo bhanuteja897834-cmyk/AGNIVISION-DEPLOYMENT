@@ -883,6 +883,9 @@ _baseline_managers: Dict[str, HistoricalBaselineManager] = {}
 
 def get_historical_baseline_manager(mode: Optional[str] = None) -> HistoricalBaselineManager:
     key = (mode or DEFAULT_REGION_KEY).strip().lower()
+    # Use the same archive region for the Eastern India event dataset aliases.
+    if key in ("eastern_india", "demo", "east"):
+        key = "eastern"
     if key not in MONITORING_REGIONS:
         key = DEFAULT_REGION_KEY
     if key not in _baseline_managers:

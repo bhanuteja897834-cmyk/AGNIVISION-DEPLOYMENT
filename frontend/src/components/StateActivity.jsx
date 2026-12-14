@@ -1,5 +1,7 @@
 import React, { useMemo } from "react";
 
+const observationPluralRules = new Intl.PluralRules("en");
+
 export default function StateActivity({ fires = [] }) {
   const stateData = useMemo(() => {
     if (!fires || fires.length === 0) {
@@ -78,7 +80,7 @@ export default function StateActivity({ fires = [] }) {
                   <div className="state-info">
                     <strong className="state-name">{item.state}</strong>
                     <span className="state-count-tag">
-                      {item.count} events ({item.pct}%)
+                      {item.count} {observationPluralRules.select(item.count) === "one" ? "observation" : "observations"} ({item.pct}%)
                     </span>
                   </div>
 

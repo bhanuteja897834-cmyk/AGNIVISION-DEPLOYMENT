@@ -1,6 +1,8 @@
 import React, { useMemo } from "react";
+import { readTemporalNumber } from "../utils/temporalExplorerView.js";
 
-export default function ThermalOverview({ fires = [] }) {
+export default function ThermalOverview({ fires = [], demo = false }) {
+  const windowLabel = demo ? "Eastern India demo archive" : "Selected FIRMS observation window";
   const stats = useMemo(() => {
     if (!fires || fires.length === 0) return null;
 
@@ -20,16 +22,16 @@ export default function ThermalOverview({ fires = [] }) {
     let confOther = 0;
 
     for (const f of fires) {
-      const frpVal = Number(f?.frp);
-      if (Number.isFinite(frpVal) && frpVal >= 0) {
+      const frpVal = readTemporalNumber(f?.frp);
+      if (frpVal !== null && frpVal >= 0) {
         frpSum += frpVal;
         frpCount++;
         if (frpVal < minFrp) minFrp = frpVal;
         if (frpVal > maxFrp) maxFrp = frpVal;
       }
 
-      const bVal = Number(f?.bright_ti4 || f?.brightness);
-      if (Number.isFinite(bVal) && bVal > 0) {
+      const bVal = readTemporalNumber(f?.bright_ti4) ?? readTemporalNumber(f?.brightness);
+      if (bVal !== null && bVal >= 0) {
         bSum += bVal;
         bCount++;
         if (bVal < minBrightness) minBrightness = bVal;
@@ -50,12 +52,12 @@ export default function ThermalOverview({ fires = [] }) {
 
     return {
       total: fires.length,
-      avgFrp: frpCount > 0 ? (frpSum / frpCount).toFixed(2) : "—",
-      minFrp: minFrp !== Infinity ? minFrp.toFixed(2) : "—",
-      maxFrp: maxFrp !== -Infinity ? maxFrp.toFixed(2) : "—",
-      avgBrightness: bCount > 0 ? (bSum / bCount).toFixed(1) : "—",
-      minBrightness: minBrightness !== Infinity ? minBrightness.toFixed(1) : "—",
-      maxBrightness: maxBrightness !== -Infinity ? maxBrightness.toFixed(1) : "—",
+      avgFrp: frpCount > 0 ? (frpSum / frpCount).toFixed(2) : null,
+      minFrp: frpCount > 0 ? `${minFrp.toFixed(2)} MW` : "Unavailable",
+      maxFrp: frpCount > 0 ? `${maxFrp.toFixed(2)} MW` : "Unavailable",
+      avgBrightness: bCount > 0 ? (bSum / bCount).toFixed(1) : null,
+      minBrightness: bCount > 0 ? `${minBrightness.toFixed(1)} K` : "Unavailable",
+      maxBrightness: bCount > 0 ? `${maxBrightness.toFixed(1)} K` : "Unavailable",
       confHigh,
       confNominal,
       confLow,
@@ -71,9 +73,9 @@ export default function ThermalOverview({ fires = [] }) {
       <div className="dashboard-panel">
         <div className="panel-title-row">
           <h3>Thermal Activity Overview</h3>
-          <span className="window-pill">Current FIRMS observation window</span>
+          <span className="window-pill">{windowLabel}</span>
         </div>
-        <div className="panel-empty-state">No thermal observations in current query window.</div>
+        <div className="panel-empty-state">No thermal observations in the selected dataset and window.</div>
       </div>
     );
   }
@@ -84,10 +86,10 @@ export default function ThermalOverview({ fires = [] }) {
         <div>
           <h3>Thermal Activity Overview</h3>
           <p className="panel-subtitle">
-            Aggregated statistics derived directly from current VIIRS NOAA-20 NRT observations
+            Statistics for the loaded observations with reported measurements
           </p>
         </div>
-        <span className="window-pill">Current FIRMS observation window</span>
+        <span className="window-pill">{windowLabel}</span>
       </div>
 
       <div className="thermal-stats-grid">
@@ -95,13 +97,13 @@ export default function ThermalOverview({ fires = [] }) {
         <div className="stat-card">
           <div className="stat-label">FIRE RADIATIVE POWER (FRP)</div>
           <div className="stat-main-metric">
-            <span className="stat-big-val">{stats.avgFrp}</span>
-            <span className="stat-unit">MW avg</span>
+            <span className={stats.avgFrp === null ? "stat-unit" : "stat-big-val"}>{stats.avgFrp ?? "Unavailable"}</span>
+            {stats.avgFrp !== null && <span className="stat-unit">MW avg</span>}
           </div>
           <div className="stat-sub-metrics">
-            <span>Min: <strong>{stats.minFrp} MW</strong></span>
+            <span>Min: <strong>{stats.minFrp}</strong></span>
             <span>•</span>
-            <span>Max: <strong>{stats.maxFrp} MW</strong></span>
+            <span>Max: <strong>{stats.maxFrp}</strong></span>
           </div>
         </div>
 
@@ -109,13 +111,13 @@ export default function ThermalOverview({ fires = [] }) {
         <div className="stat-card">
           <div className="stat-label">BRIGHTNESS TEMPERATURE (4µm)</div>
           <div className="stat-main-metric">
-            <span className="stat-big-val">{stats.avgBrightness}</span>
-            <span className="stat-unit">K avg</span>
+            <span className={stats.avgBrightness === null ? "stat-unit" : "stat-big-val"}>{stats.avgBrightness ?? "Unavailable"}</span>
+            {stats.avgBrightness !== null && <span className="stat-unit">K avg</span>}
           </div>
           <div className="stat-sub-metrics">
-            <span>Min: <strong>{stats.minBrightness} K</strong></span>
+            <span>Min: <strong>{stats.minBrightness}</strong></span>
             <span>•</span>
-            <span>Max: <strong>{stats.maxBrightness} K</strong></span>
+            <span>Max: <strong>{stats.maxBrightness}</strong></span>
           </div>
         </div>
 
