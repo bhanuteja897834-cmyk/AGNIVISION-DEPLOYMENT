@@ -27,6 +27,41 @@ AGNIVISION-GIS is a geospatial platform developed by our team as part of the **S
 | Data Sources | NASA FIRMS, Open-Meteo, OpenStreetMap |
 | Authentication | Supabase (optional configuration) |
 
+## 🤖 Machine Learning Models
+
+AGNIVISION supports multiple versions of Random Forest-based thermal event classifiers.
+
+| Model | Features | Classes |
+|---|---:|---:|
+| V1 – Legacy production model | 25 | Not specified |
+| V2 – Candidate B | 28 | 4 |
+| V3 – Six-class model | 28 | 6 |
+
+V2 and V3 use 400-estimator Random Forest classifiers. Their features combine satellite brightness and FRP, temporal activity, weather conditions, and geographic context.
+
+**V3 event classes:**
+- FOREST_FIRE
+- AGRICULTURAL_FIRE
+- GAS_FLARE
+- INDUSTRIAL_FIRE
+- OTHER_THERMAL_EVENT
+- UNKNOWN
+
+Model-based predictions require compatible model artifacts and the corresponding feature context registry.
+
+## 📊 Data Sources
+
+| Data Source | Purpose |
+|---|---|
+| [NASA FIRMS](https://firms.modaps.eosdis.nasa.gov/) | VIIRS satellite thermal observations |
+| [Open-Meteo](https://open-meteo.com/) | Temperature, wind and precipitation data |
+| [OpenStreetMap](https://www.openstreetmap.org/) / Overpass | Nearby industrial and infrastructure information |
+| [World Bank Global Gas Flaring Tracker](https://www.worldbank.org/en/programs/gasflaringreduction/global-flaring-data) | Gas-flaring location context |
+| [Global Energy Monitor](https://globalenergymonitor.org/projects/global-oil-gas-plant-tracker/) | Oil and gas facility context |
+| [Natural Earth](https://www.naturalearthdata.com/) | State boundaries and regional lake geography |
+
+These sources support satellite monitoring, geographic validation, historical analysis and ML feature generation.
+
 ## 🔄 How It Works
 
 1. Satellite thermal observations are collected from NASA FIRMS.
