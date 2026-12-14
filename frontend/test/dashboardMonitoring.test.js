@@ -80,6 +80,19 @@ test("zero reported observations and a missing archive date are distinct", () =>
   assert.equal(absent.count, null);
 });
 
+test("archive metadata shows only sources and date bounds reported for the stored dataset", () => {
+  const status = describeMonitoring(missing, done({ status: "success", stats: {
+    min_date: "2026-09-16", max_date: "2026-09-30",
+    sources: ["VIIRS_NOAA20_NRT", "VIIRS_NOAA21_NRT", "VIIRS_NOAA20_NRT", null],
+  } }));
+  assert.equal(status.coverageStart, "2026-09-16");
+  assert.equal(status.date, "2026-09-30");
+  assert.deepEqual(status.sources, ["VIIRS_NOAA20_NRT", "VIIRS_NOAA21_NRT"]);
+  const unavailable = describeMonitoring(missing, missing);
+  assert.equal(unavailable.coverageStart, null);
+  assert.deepEqual(unavailable.sources, []);
+});
+
 test("malformed monitoring values do not masquerade as observations or a current sync", () => {
   const status = describeMonitoring(done({ ...scheduler, last_successful_sync_completed_at: "invalid", interval_seconds: -15 }),
     done({ status: "success", stats: { max_date: "yesterday", max_date_count: -10 } }));

@@ -1,12 +1,63 @@
 param(
     [string]$PythonExecutable = 'python',
     [string]$SupabaseIssuer = '',
+    [string]$IndiaObservationCache,
+    [string]$IndiaEventCache,
+    [string]$EasternIndiaSnapshot,
+    [string]$ModelDataDirectory,
+    [string]$ModelManifest,
+    [string]$RuntimeParent,
     [switch]$Start
 )
 
 $ErrorActionPreference = 'Stop'
 $backendSource = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../backend')).Path
 $python = (Get-Command $PythonExecutable -CommandType Application | Select-Object -First 1).Source
+
+function Get-RegularFile([string]$Path) {
+    $file = Get-Item -LiteralPath $Path -Force
+    if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'An optional runtime input is not a regular file.'
+    }
+    return $file
+}
+
+if ([bool]$IndiaObservationCache -ne [bool]$IndiaEventCache) {
+    throw 'Supply the reviewed India observation and event caches together.'
+}
+if ([bool]$ModelDataDirectory -ne [bool]$ModelManifest) {
+    throw 'Supply the locally authorized model data directory and its trusted SHA-256 manifest together.'
+}
+
+$reviewedInputs = [ordered]@{}
+if ($IndiaObservationCache) {
+    $observations = (Get-RegularFile $IndiaObservationCache).FullName
+    $reviewedInputs['backend/data/india/firms_india_observations.json'] = $observations
+    $reviewedInputs['persistent_data/firms_india_observations.json'] = $observations
+    $reviewedInputs['persistent_data/firms_india_events.json'] = (Get-RegularFile $IndiaEventCache).FullName
+}
+if ($EasternIndiaSnapshot) {
+    $reviewedInputs['backend/data/existing/firms_eastern_india_918.json'] = (Get-RegularFile $EasternIndiaSnapshot).FullName
+}
+
+$artifactHashes = @{}
+if ($ModelDataDirectory) {
+    $manifest = Get-Content -LiteralPath (Get-RegularFile $ModelManifest).FullName -Raw | ConvertFrom-Json -AsHashtable
+    foreach ($relative in @(
+        'ml_context_registry.joblib',
+        'models/Candidate_B_28Features_BalancedSubsample.joblib',
+        'models/Candidate_V3_6Classes_28Features.joblib'
+    )) {
+        $digest = $manifest[$relative]
+        $file = Get-RegularFile (Join-Path $ModelDataDirectory $relative)
+        if ($digest -notmatch '^[a-f0-9]{64}$' -or (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ne $digest) {
+            throw "Private model artifact failed SHA-256 verification: $relative."
+        }
+        $destination = "backend/data/$relative"
+        $reviewedInputs[$destination] = $file.FullName
+        $artifactHashes[$destination] = $digest
+    }
+}
 
 $modules = @(
     'main.py', 'anomaly_analysis.py', 'auth_dependencies.py', 'classification_engine.py',
@@ -31,10 +82,19 @@ foreach ($relative in ($modules + $gis)) {
     }
 }
 
-$runtimeRoot = [IO.Directory]::CreateTempSubdirectory('agnivision-local-').FullName
+if ($RuntimeParent) {
+    $parent = Get-Item -LiteralPath $RuntimeParent
+    if (-not $parent.PSIsContainer -or ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'The runtime parent must be a regular directory.'
+    }
+    $runtimeRoot = Join-Path $parent.FullName ('agnivision-local-' + [Guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($runtimeRoot)
+} else {
+    $runtimeRoot = [IO.Directory]::CreateTempSubdirectory('agnivision-local-').FullName
+}
 $app = Join-Path $runtimeRoot 'backend'
 $data = Join-Path $runtimeRoot 'persistent_data'
-foreach ($relative in 'backend/data/firms', 'backend/data/existing', 'backend/data/india', 'persistent_data') {
+foreach ($relative in 'backend/data/firms', 'backend/data/existing', 'backend/data/india', 'backend/data/models', 'persistent_data') {
     [void][IO.Directory]::CreateDirectory((Join-Path $runtimeRoot $relative))
 }
 foreach ($relative in ($modules + $gis)) {
@@ -50,7 +110,16 @@ $fixtures = [ordered]@{
     'backend/data/existing/firms_eastern_india_918.json' = $emptyObservations
 }
 foreach ($relative in $fixtures.Keys) {
-    [IO.File]::WriteAllText((Join-Path $runtimeRoot $relative), $fixtures[$relative])
+    if (-not $reviewedInputs.Contains($relative)) {
+        [IO.File]::WriteAllText((Join-Path $runtimeRoot $relative), $fixtures[$relative])
+    }
+}
+foreach ($relative in $reviewedInputs.Keys) {
+    $destination = Join-Path $runtimeRoot $relative
+    Copy-Item -LiteralPath $reviewedInputs[$relative] -Destination $destination
+    if ($artifactHashes.ContainsKey($relative) -and (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -ne $artifactHashes[$relative]) {
+        throw "Staged model artifact failed SHA-256 verification: $relative."
+    }
 }
 
 $child = [Diagnostics.ProcessStartInfo]::new()
@@ -138,7 +207,8 @@ if missing:
 print('Application imports, Python dependency availability, and disposable file inventory verified.', flush=True)
 '@
 
-$inventory = @($modules + $gis | ForEach-Object { "backend/$_" }) + @($fixtures.Keys)
+$inventory = @((@($modules + $gis | ForEach-Object { "backend/$_" }) + @($fixtures.Keys) + @($reviewedInputs.Keys)) |
+    Sort-Object -Unique)
 foreach ($argument in (@('-E', '-B', '-c', $preflight, $backendSource, $runtimeRoot) + $inventory)) {
     $child.ArgumentList.Add($argument)
 }
@@ -151,7 +221,7 @@ if ($process.ExitCode -ne 0) {
     throw 'Backend preflight failed. Uvicorn was not started.'
 }
 
-Write-Output 'Configuration: synthetic storage, automatic FIRMS sync off, one worker, loopback port 8002.'
+Write-Output 'Configuration: fresh verification storage, automatic FIRMS sync off, one worker, loopback port 8002.'
 if ($Start) {
     $child.ArgumentList.Clear()
     foreach ($argument in '-E', '-B', '-m', 'uvicorn', 'main:app', '--host', '127.0.0.1', '--port', '8002', '--workers', '1') {

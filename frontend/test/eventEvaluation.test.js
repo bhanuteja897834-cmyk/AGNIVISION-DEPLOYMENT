@@ -75,6 +75,29 @@ test("switching or retrying a resource masks previous data and aborts an obsolet
   }
 });
 
+test("switching models clears the previous prediction and preserves the exact model diagnostic", async (t) => {
+  const modelRequest = (version) => ({
+    url: evaluationUrls("", eventId, "eastern_india", version).prediction,
+    kind: "prediction", eventId, modelVersion: version, attempt: 0,
+  });
+  const v2 = modelRequest("v2");
+  const v3 = modelRequest("v3");
+  const prediction = {
+    status: "ready", event_id: eventId, predicted_class: "FOREST_FIRE", confidence: 1,
+    probabilities: { FOREST_FIRE: 1 }, model_type: "RandomForestClassifier",
+    model_version: "v2_28feature_candidate_b",
+  };
+  const reason = "The flat V3 model artifact is missing from this backend.";
+  t.mock.method(globalThis, "fetch", async (url) => {
+    assert.ok(url === v2.url || url === v3.url);
+    return Response.json(url === v2.url ? prediction : { status: "unavailable", event_id: eventId, reason });
+  });
+  const signal = new AbortController().signal;
+  const data = await loadEvaluationResource(v2, signal);
+  assert.deepEqual(evaluationResourceState(v3, { request: v2, data }), { data: null, loading: true, error: null });
+  await assert.rejects(loadEvaluationResource(v3, signal), { message: reason });
+});
+
 test("missing measurements leave chart gaps while reported zeros and valid centroids survive", () => {
   const observations = [observation, { frp: " ", bright_ti4: null }, { frp: 4, brightness: "340" }];
   for (const [field, values] of [["frp", [0, 4]], ["brightness", [320, 340]]]) {

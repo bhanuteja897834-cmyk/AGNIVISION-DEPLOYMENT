@@ -5,10 +5,12 @@ multi-satellite ingestion, date-range chunking, MAP_KEY security, and API endpoi
 """
 
 import os
+import json
 import shutil
 import tempfile
 import unittest
 import datetime
+from pathlib import Path
 from unittest.mock import patch, MagicMock
 
 from fastapi.testclient import TestClient
@@ -42,6 +44,34 @@ class TestFIRMSTemporalPipeline(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def test_cache_seed_preserves_satellite_and_product_and_is_idempotent(self):
+        root = Path(self.test_dir)
+        cache = root / "data" / "india" / "firms_india_observations.json"
+        cache.parent.mkdir(parents=True)
+        first = {
+            "latitude": 22.43, "longitude": 87.23, "acq_date": "2026-09-21",
+            "acq_time": "1015", "satellite": "N20", "version": "2.0NRT",
+            "frp": 0,
+            "geographic_validation": {"state": "West Bengal", "domain": "LAND"},
+        }
+        second = {**first, "satellite": "NOAA-21", "source": "VIIRS_NOAA21_NRT"}
+        standard = {**first, "satellite": "N21", "version": "2.0", "source": "VIIRS_NOAA21_SP"}
+        mislabeled = {**first, "source": "VIIRS_NOAA21_NRT"}
+        ambiguous = {**first, "version": None}
+        cache.write_text(json.dumps({"fires": [first, second, standard, first, mislabeled, ambiguous]}), encoding="utf-8")
+        with patch(f"{FIRMSDatabase.__module__}.__file__", str(root / "data" / "firms" / "models.py")):
+            self.assertEqual(self.db.seed_from_existing_cache(), 3)
+            self.assertEqual(self.db.seed_from_existing_cache(), 0)
+        with self.db.get_connection() as connection:
+            rows = connection.execute(
+                "SELECT source, satellite, frp, state, domain FROM firms_hotspots ORDER BY source"
+            ).fetchall()
+        self.assertEqual([tuple(row) for row in rows], [
+            ("VIIRS_NOAA20_NRT", "NOAA-20", 0, "West Bengal", "LAND"),
+            ("VIIRS_NOAA21_NRT", "NOAA-21", 0, "West Bengal", "LAND"),
+            ("VIIRS_NOAA21_SP", "NOAA-21", 0, "West Bengal", "LAND"),
+        ])
 
     # -------------------------------------------------------------------------
     # A. Date Range Chunking (> 5 days)

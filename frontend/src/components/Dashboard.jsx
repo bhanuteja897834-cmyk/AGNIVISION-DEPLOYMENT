@@ -225,7 +225,7 @@ export default function Dashboard({
         {verificationUnavailable && !loadingVerified
           ? <div className="dashboard-feedback warning" role="status">The public verification summary is currently unavailable.</div>
           : <VerificationSummary verifiedEvents={verifiedEvents} loading={loadingVerified} onInspectCoordinates={onInspectCoordinates} />}
-        <DataSources />
+        <DataSources monitoring={monitoring} />
       </section>
     </main>
   );

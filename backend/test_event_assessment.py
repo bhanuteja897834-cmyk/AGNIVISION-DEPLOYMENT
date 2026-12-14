@@ -139,15 +139,53 @@ class TestEventAssessment(unittest.TestCase):
         self.assertIn("crop", res["explanation"].lower())
 
     def test_04_assess_evt_000230(self):
-        """EVT-000230: Peak FRP of 6.6 MW (> 5.0 MW threshold) warrants HIGH_PRIORITY."""
-        ev = find_event("EVT-000230")
-        self.assertIsNotNone(ev)
-        res = assess_event(ev, baseline_manager=self.mgr)
+        """A synthetic event with 6.6 MW peak FRP warrants high-priority assessment."""
+        import backend.event_assessment as assessment_module
 
-        self.assertEqual(res["event_id"], "EVT-000230")
+        event = {
+            "event_id": "EVT-SYNTHETIC-HIGH-FRP",
+            "observation_count": 1,
+            "persistence_days": 1.0,
+            "observations": [{
+                "latitude": 23.0,
+                "longitude": 85.0,
+                "acq_date": "2026-10-03",
+                "acq_time": "0915",
+                "frp": 6.6,
+                "brightness": 330.0,
+                "bright_ti4": 330.0,
+                "bright_ti5": 300.0,
+            }],
+            "frp_summary": {"max": 6.6, "mean": 6.6},
+            "brightness_summary": {"max": 330.0, "mean": 330.0},
+            "geographic_validation": {
+                "domain": "LAND",
+                "state": "Jharkhand",
+            },
+        }
+
+        with patch.object(
+            assessment_module.ml_model_service,
+            "predict_event",
+            return_value={
+                "predicted_class": "UNKNOWN",
+                "confidence": 0.0,
+                "probabilities": {"UNKNOWN": 1.0},
+            },
+        ):
+            res = assess_event(
+                event,
+                anomaly_result={
+                    "status": "UNAVAILABLE",
+                    "interpretation": "UNAVAILABLE",
+                },
+                asset_data={"industrial": [], "power": []},
+            )
+
+        self.assertEqual(res["event_id"], "EVT-SYNTHETIC-HIGH-FRP")
         self.assertEqual(res["assessment"], ASSESSMENT_HIGH_PRIORITY)
         self.assertIn("peak frp", res["explanation"].lower())
-
+        self.assertEqual(res["evidence"]["thermal"]["max_frp_mw"], 6.6)
     def test_05_low_confidence_anomaly(self):
         """Marginal single-pass detection with low FRP (< 2.0 MW) is LOW_CONFIDENCE_THERMAL_ANOMALY."""
         dummy_low = {

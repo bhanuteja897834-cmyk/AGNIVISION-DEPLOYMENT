@@ -473,12 +473,14 @@ class MLModelService:
                     )
                     return True
                 except Exception as e:
-                    self._v2_load_error = f"Exception loading V2 model from {path}: {str(e)}"
-                    logger.error(f"[ML_MODEL] {self._v2_load_error}")
+                    logger.error("[ML_MODEL] V2 artifact load or validation failed (%s)", type(e).__name__)
                     self._v2_model = None
                     self._v2_is_loaded = False
 
-        self._v2_load_error = "No usable V2 model artifact was found."
+        self._v2_load_error = (
+            "The V2 artifact could not be loaded or did not match the required feature and class schema."
+            if self._v2_model_path else "The V2 model artifact is missing from this backend."
+        )
         logger.warning(f"[ML_MODEL] {self._v2_load_error}")
         return False
 
@@ -535,12 +537,15 @@ class MLModelService:
                     )
                     return True
                 except Exception as e:
-                    self._v3_load_error = f"Exception loading V3 model from {path}: {str(e)}"
-                    logger.error(f"[ML_MODEL] {self._v3_load_error}")
+                    logger.error("[ML_MODEL] V3 artifact load or validation failed (%s)", type(e).__name__)
                     self._v3_model = None
                     self._v3_is_loaded = False
 
-        self._v3_load_error = "No usable flat V3 model artifact was found." if flat_only else "No usable V3 model artifact was found."
+        variant = "flat V3" if flat_only else "V3"
+        self._v3_load_error = (
+            f"The {variant} artifact could not be loaded or did not match the required feature and class schema."
+            if self._v3_model_path else f"The {variant} model artifact is missing from this backend."
+        )
         logger.info(f"[ML_MODEL] {self._v3_load_error}")
         return False
 
@@ -885,7 +890,9 @@ class MLModelService:
                 break
         else:
             label = "The requested flat V3 model" if requested_version == MODEL_VERSION_V3 else f"Model '{initial_version}'"
-            return _unavailable_prediction(f"{label} is unavailable.", requested_version)
+            details = {MODEL_VERSION_V2: self._v2_load_error, MODEL_VERSION_V3: self._v3_load_error}
+            reason = details.get(requested_version) or f"{label} is unavailable."
+            return _unavailable_prediction(reason, requested_version)
 
         if target_version == MODEL_VERSION_V3:
             model, classes, feature_names = self._v3_model, self._v3_classes, self._v3_feature_names

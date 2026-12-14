@@ -1,6 +1,11 @@
 import React from "react";
+import { formatDisplayDate } from "../utils/dateUtils.js";
 
-export default function DataSources() {
+export default function DataSources({ monitoring = {} }) {
+  const { coverageStart, date, sources = [], statsLabel = "Unavailable" } = monitoring;
+  const coverage = coverageStart && date
+    ? coverageStart === date ? formatDisplayDate(date) : formatDisplayDate(coverageStart) + " – " + formatDisplayDate(date)
+    : statsLabel;
   return (
     <div className="dashboard-panel data-sources-panel">
       <div className="panel-title-row">
@@ -21,12 +26,12 @@ export default function DataSources() {
           </div>
           <p className="source-name">VIIRS 375 m · NOAA-20 and NOAA-21</p>
           <p className="source-detail">
-            The All-India dataset includes Standard Processing (SP) and Near Real-Time (NRT) detections with brightness temperature, fire radiative power (FRP), and sensor confidence.
+            All-India Coverage shows stored detections for the selected dates. FIRMS detections include brightness temperature, fire radiative power (FRP), and sensor confidence.
           </p>
           <div className="source-meta">
             <span>Provider: NASA EOSDIS / LANCE</span>
-            <span>VIIRS_NOAA20_SP · VIIRS_NOAA20_NRT</span>
-            <span>VIIRS_NOAA21_SP · VIIRS_NOAA21_NRT</span>
+            <span>Stored acquisition dates: {coverage}</span>
+            {sources.length > 0 && <span>Stored sources: {sources.join(" · ")}</span>}
           </div>
         </div>
 

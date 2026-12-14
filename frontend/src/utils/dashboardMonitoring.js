@@ -10,6 +10,11 @@ export function describeMonitoring(syncState, statsState) {
     ? sync.interval_seconds : null;
   const date = typeof stats?.max_date === "string" && datePattern.test(stats.max_date)
     ? stats.max_date : null;
+  const coverageStart = date && typeof stats?.min_date === "string" &&
+    datePattern.test(stats.min_date) && stats.min_date <= date ? stats.min_date : null;
+  const sources = Array.isArray(stats?.sources)
+    ? [...new Set(stats.sources.filter((source) => typeof source === "string" && source.trim()))]
+    : [];
   const count = Number.isInteger(stats?.max_date_count) && stats.max_date_count >= 0
     ? stats.max_date_count : null;
 
@@ -34,6 +39,8 @@ export function describeMonitoring(syncState, statsState) {
   return {
     ...status,
     date,
+    coverageStart,
+    sources,
     count,
     statsLabel: statsState.phase === "loading" ? "Checking archive" : stats && stats.max_date === null
       ? "No stored observations" : "Unavailable",

@@ -265,7 +265,10 @@ class TestBackendLifespan(unittest.TestCase):
         self.assertIsNone(scheduler._thread)
         self.assertEqual(scheduler.last_sync_status, "success")
         self.assertIs(synced.call_args.args[0].db, first_db)
-        queried.assert_called_once_with(first_db, limit=250, start_date=None, end_date=None, enrich_geo=False)
+        queried.assert_called_once_with(
+            first_db, limit=250, start_date=None, end_date=None, enrich_geo=False,
+            after=None, max_id=first_db.get_hotspot_high_water_id(),
+        )
         self.assert_services_stopped()
 
         os.environ["FIRMS_AUTO_SYNC_ENABLED"] = "false"
@@ -288,7 +291,10 @@ class TestBackendLifespan(unittest.TestCase):
             with patch.object(main, "firms_db", replacement_db):
                 main.firms_sync_scheduler.post_sync_hook()
 
-        queried.assert_called_once_with(first_db, limit=250, start_date=None, end_date=None, enrich_geo=False)
+        queried.assert_called_once_with(
+            first_db, limit=250, start_date=None, end_date=None, enrich_geo=False,
+            after=None, max_id=first_db.get_hotspot_high_water_id(),
+        )
 
     def test_historical_preload_drains_before_restart(self):
         os.environ["NASA_FIRMS_MAP_KEY"] = "offline-lifecycle-fixture"

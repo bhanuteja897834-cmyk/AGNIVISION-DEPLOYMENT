@@ -105,9 +105,11 @@ def test_routes_serve_only_the_requested_available_model(setup_models, available
         response = with_api.get("/ml/predict", params={"event_id": EVENT_ID, "model_version": missing})
         assert response.status_code == 200
         assert_unavailable(response.json(), model_version)
+        assert "artifact is missing" in response.json()["reason"]
         metadata = with_api.get("/ml/metadata", params={"version": missing}).json()
         assert metadata["is_loaded"] is False
         assert metadata["observation_dependencies_ready"] is False
+        assert metadata["error"] == response.json()["reason"]
     finally:
         with_api.close()
     assert loads == [available]
@@ -134,7 +136,10 @@ def test_explicit_load_error_never_invokes_older_estimator(setup_models, selecte
     older = ("v1", "v2") if selected == "v3" else ("v1",)
     service, loads, _ = setup_models(*older, corrupt=(corrupt,))
     loads.clear()
-    assert_unavailable(service.predict_observation(OBSERVATION, model_version=selected), version)
+    result = service.predict_observation(OBSERVATION, model_version=selected)
+    assert_unavailable(result, version)
+    assert "artifact could not be loaded" in result["reason"]
+    assert "synthetic corrupt estimator" not in result["reason"]
     assert loads == [corrupt]
 
 

@@ -29,6 +29,24 @@ SATELLITE_NAME_MAP = {
 }
 
 
+def resolve_cached_viirs_source(row: Dict[str, Any]) -> Optional[str]:
+    """Recover the source of a cached observation without guessing its satellite or product."""
+    satellite = SATELLITE_NAME_MAP.get(str(row.get("satellite") or "").strip().upper())
+    prefixes = {"NOAA-20": "VIIRS_NOAA20", "NOAA-21": "VIIRS_NOAA21", "S-NPP": "VIIRS_SNPP"}
+    prefix = prefixes.get(satellite)
+    if prefix is None:
+        return None
+
+    version = str(row.get("version") or "").strip().upper()
+    product = {"2.0NRT": "NRT", "2.0": "SP", "2": "SP"}.get(version)
+    source = str(row.get("source") or "").strip()
+    if source:
+        if source in (f"{prefix}_NRT", f"{prefix}_SP") and (product is None or source == f"{prefix}_{product}"):
+            return source
+        return None
+    return f"{prefix}_{product}" if product else None
+
+
 def parse_float_safe(val: Any) -> Optional[float]:
     """Safely parses float, returning None for invalid or infinite values."""
     if val is None or val == "":

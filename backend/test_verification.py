@@ -42,7 +42,7 @@ class TestHumanVerificationWorkflow(unittest.TestCase):
         identity = cls.enterClassContext(synthetic_auth(main_module.app))
         cls.client = TestClient(main_module.app, headers=identity.headers("verification:write", "verification:read"))
         # Pre-warm events
-        fires = cls.client.get("/fires").raise_for_status().json()["fires"]
+        fires = cls.client.get("/fires/demo").raise_for_status().json()["fires"]
         cls.sample_fire = fires[0]
         cls.client.get("/events")
 

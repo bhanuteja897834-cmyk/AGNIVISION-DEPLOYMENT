@@ -220,7 +220,8 @@ def _get_hotspot_event_lookup():
                 "persistence_days": f.get("persistence_days", 1),
                 "risk_level": f.get("risk_level"),
                 "risk_score": f.get("risk_score"),
-                "event_type": f.get("event_type") or "Multi-Observation Event"
+                "event_type": f.get("event_type") or "Multi-Observation Event",
+                "dataset": "eastern_india",
             }
             lookup.setdefault((d, t, lat, lon), entry)
             lookup.setdefault((d, lat, lon), entry)
@@ -247,10 +248,7 @@ def sync_fresh_firms_events(
     db = firms_db if db is None else db
     _ensure_events_cache()
     with EVENTS_CACHE_LOCK:
-        india_events = INDIA_EVENTS_CACHE.get("events")
-        if not india_events:
-            logger.warning("[EVENT_ENGINE] sync_fresh_firms_events aborted: INDIA_EVENTS_CACHE is empty.")
-            return 0
+        india_events = INDIA_EVENTS_CACHE.get("events") or []
         try:
             # Scalable Pipeline: query records requiring association (WHERE event_id IS NULL)
             # and process them in bounded batches until all unassociated records are associated
@@ -260,17 +258,23 @@ def sync_fresh_firms_events(
             total_queried = 0
             total_processed = 0
             any_updated = False
+            max_id = db.get_hotspot_high_water_id()
+            after = None
 
             while True:
                 db_hotspots = db.query_unassociated_hotspots(
                     limit=eff_batch_size,
                     start_date=start_date,
                     end_date=end_date,
-                    enrich_geo=False
+                    enrich_geo=False,
+                    after=after,
+                    max_id=max_id,
                 )
                 if not db_hotspots:
                     break
 
+                last = db_hotspots[-1]
+                after = (last["acq_date"], last["acq_time"], last["id"])
                 total_queried += len(db_hotspots)
                 _MAINTENANCE_STATUS["records_queried"] = total_queried
 
@@ -300,11 +304,13 @@ def sync_fresh_firms_events(
                     except (ValueError, TypeError):
                         lat, lon = None, None
 
-                    base_match = (lookup.get((d, t, lat, lon)) or lookup.get((d, lat, lon))) if (lat is not None and lon is not None) else None
-                    if base_match and base_match.get("event_id"):
-                        eid = base_match.get("event_id")
-                    else:
-                        eid = h.get("event_id") or hash_to_eid.get(h.get("raw_hash"))
+                    eid = h.get("event_id") or hash_to_eid.get(h.get("raw_hash"))
+                    if lat is not None and lon is not None:
+                        for key in ((d, t, lat, lon), (d, lat, lon)):
+                            base_match = lookup.get(key)
+                            if base_match and base_match.get("dataset") != "eastern_india" and base_match.get("event_id"):
+                                eid = base_match["event_id"]
+                                break
 
                     hid = h.get("id")
                     if eid and hid:
@@ -323,8 +329,8 @@ def sync_fresh_firms_events(
                     INDIA_EVENTS_CACHE["events"] = updated_events
                     INDIA_EVENTS_CACHE["fires"] = updated_fires
 
-                # If batch size returned fewer records than requested or no IDs were updated, break to avoid looping
-                if len(db_hotspots) < eff_batch_size or not id_updates:
+                # The cursor advances even when every row in this batch remains unassociated.
+                if len(db_hotspots) < eff_batch_size:
                     break
 
             if any_updated or total_id_updates > 0:

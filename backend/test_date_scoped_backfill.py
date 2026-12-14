@@ -13,6 +13,7 @@ H. Input validation: POST /api/v1/maintenance/backfill rejects invalid date rang
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 try:
@@ -260,6 +261,9 @@ class TestDateScopedBackfill(unittest.TestCase):
         main_mod.firms_db = self.db
 
         class FailingFirmsDB:
+            def get_hotspot_high_water_id(self):
+                return 0
+
             def query_unassociated_hotspots(self, *args, **kwargs):
                 raise RuntimeError("Simulated database failure during association")
 
@@ -326,6 +330,55 @@ class TestDateScopedBackfill(unittest.TestCase):
             self.assertEqual(status["new_events_associated"], 1)
         finally:
             main_mod.firms_db = orig_db
+
+    def test_backfill_continues_past_a_full_batch_with_no_updates(self):
+        day = "2026-10-09"
+
+        def observation(latitude, longitude):
+            record, error = normalize_firms_record({
+                "latitude": latitude, "longitude": longitude,
+                "acq_date": day, "acq_time": "0900",
+                "brightness": 330.0, "bright_ti5": 298.0, "frp": 10.0,
+                "confidence": "nominal", "daynight": "D", "satellite": "NOAA-20",
+            }, source="VIIRS_NOAA20_NRT")
+            self.assertIsNone(error)
+            return {**record, "state": "Odisha", "domain": "LAND"}
+
+        # Seen by the India catalog without an event ID, so the full first page
+        # produces no updates. Equal timestamps make the row ID the tie-breaker.
+        unlinked = [observation(19.0 + index / 1000, 84.0) for index in range(100)]
+        pair = [observation(25.0, 85.0), observation(25.001, 85.0)]
+        prior = {**observation(28.0, 88.0), "event_id": "EVT-000950"}
+        self.db.insert_hotspots([*unlinked, *pair, prior])
+        india = {"timestamp": 0, "events": [{"event_id": prior["event_id"]}], "fires": list(unlinked)}
+        demo_record = {**pair[0], "event_id": "EVT-000001"}
+        demo = {"timestamp": 0, "events": [{"event_id": demo_record["event_id"]}], "fires": [demo_record]}
+
+        with (
+            patch.object(main_module, "INDIA_EVENTS_CACHE", india),
+            patch.object(main_module, "DEMO_EVENTS_CACHE", demo),
+            patch.object(main_module, "EVENTS_CACHE", demo),
+            patch.object(main_module, "HOTSPOT_EVENT_LOOKUP", None),
+            patch.object(main_module, "_MAINTENANCE_STATUS", dict(main_module._MAINTENANCE_STATUS)) as status,
+            patch.object(main_module.india_firms_manager, "save_india_events") as save_events,
+            patch.object(main_module.india_firms_manager, "save_india_observations"),
+        ):
+            self.assertEqual(main_module.sync_fresh_firms_events(100, day, day, db=self.db), 1)
+            self.assertEqual(status["records_queried"], 102)
+            self.assertEqual(status["records_processed"], 102)
+            self.assertEqual(status["total_id_updates"], 2)
+            _, rows = self.db.query_hotspots(day, day, enrich_geo=False)
+            by_hash = {row["raw_hash"]: row["event_id"] for row in rows}
+            self.assertTrue(all(by_hash[row["raw_hash"]] is None for row in unlinked))
+            self.assertEqual([by_hash[row["raw_hash"]] for row in pair], ["EVT-000951"] * 2)
+            self.assertEqual(by_hash[prior["raw_hash"]], prior["event_id"])
+            self.assertEqual(demo["fires"], [demo_record])
+            self.assertEqual(demo["events"], [{"event_id": "EVT-000001"}])
+
+            self.assertEqual(main_module.sync_fresh_firms_events(100, day, day, db=self.db), 0)
+            self.assertEqual(status["records_queried"], 100)
+            self.assertEqual(len(self.db.query_hotspots_by_event_id("EVT-000951")), 2)
+            save_events.assert_called_once()
 
 
 if __name__ == "__main__":

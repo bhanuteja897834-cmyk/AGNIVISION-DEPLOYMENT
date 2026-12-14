@@ -153,7 +153,11 @@ class FIRMSDatabase:
         offset: int = 0,
         sort_order: str = "ASC",
         unassociated_only: bool = False,
-        enrich_geo: bool = True
+        enrich_geo: bool = True,
+        *,
+        after: Optional[Tuple[str, str, int]] = None,
+        max_id: Optional[int] = None,
+        count_matches: bool = True
     ) -> Tuple[int, List[Dict[str, Any]]]:
         """
         Queries hotspots within an inclusive date range [start_date, end_date].
@@ -189,8 +193,16 @@ class FIRMSDatabase:
             params["south"] = float(bbox["south"])
             params["north"] = float(bbox["north"])
 
-        where_clause = " AND ".join(conditions)
         order_dir = "DESC" if str(sort_order).upper() == "DESC" else "ASC"
+        if after is not None:
+            comparison = "<" if order_dir == "DESC" else ">"
+            conditions.append(f"(acq_date, acq_time, id) {comparison} (:after_date, :after_time, :after_id)")
+            params["after_date"], params["after_time"], params["after_id"] = after
+        if max_id is not None:
+            conditions.append("id <= :max_id")
+            params["max_id"] = max_id
+
+        where_clause = " AND ".join(conditions)
 
         count_sql = f"SELECT COUNT(*) FROM firms_hotspots WHERE {where_clause};"
         
@@ -226,7 +238,7 @@ class FIRMSDatabase:
 
         with self.get_connection() as conn:
             cursor = conn.cursor()
-            total_matching = cursor.execute(count_sql, params).fetchone()[0]
+            total_matching = cursor.execute(count_sql, params).fetchone()[0] if count_matches else 0
             rows = cursor.execute(query_sql, params).fetchall()
             records = []
             geo_batch_cache = {}
@@ -370,13 +382,21 @@ class FIRMSDatabase:
                 records.append(d)
             return records
 
+    def get_hotspot_high_water_id(self) -> int:
+        """Capture the latest inserted row ID at the start of a maintenance scan."""
+        with self.get_connection() as conn:
+            return conn.execute("SELECT COALESCE(MAX(id), 0) FROM firms_hotspots").fetchone()[0]
+
     def query_unassociated_hotspots(
         self,
         limit: int = 5000,
         offset: int = 0,
         enrich_geo: bool = False,
         start_date: Optional[str] = None,
-        end_date: Optional[str] = None
+        end_date: Optional[str] = None,
+        *,
+        after: Optional[Tuple[str, str, int]] = None,
+        max_id: Optional[int] = None
     ) -> List[Dict[str, Any]]:
         """Queries hotspots where event_id is NULL or empty within optional date bounds."""
         _, records = self.query_hotspots(
@@ -385,7 +405,10 @@ class FIRMSDatabase:
             limit=limit,
             offset=offset,
             unassociated_only=True,
-            enrich_geo=enrich_geo
+            enrich_geo=enrich_geo,
+            after=after,
+            max_id=max_id,
+            count_matches=False,
         )
         return records
 
@@ -447,15 +470,28 @@ class FIRMSDatabase:
                 return 0
 
             import json
-            from .normalizer import normalize_firms_record
+            from .normalizer import normalize_firms_record, resolve_cached_viirs_source
             with open(india_obs_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             fires = data.get("fires", [])
             valid_batch = []
             for fire in fires:
-                rec, err = normalize_firms_record(fire, source="VIIRS_NOAA20_NRT", source_request_date=fire.get("acq_date"))
+                if not isinstance(fire, dict):
+                    continue
+                source = resolve_cached_viirs_source(fire)
+                if source is None:
+                    continue
+                rec, err = normalize_firms_record(fire, source=source, source_request_date=fire.get("acq_date"))
                 if rec and not err:
+                    geography = fire.get("geographic_validation")
+                    if isinstance(geography, dict):
+                        for field in ("state", "domain"):
+                            value = geography.get(field)
+                            if isinstance(value, str) and value.strip():
+                                rec[field] = value
                     valid_batch.append(rec)
+            if len(valid_batch) != len(fires):
+                logger.warning("[FIRMS_DB] Skipped %s invalid or unattributed cache observations", len(fires) - len(valid_batch))
             if valid_batch:
                 inserted, _ = self.insert_hotspots(valid_batch)
                 logger.info(f"[FIRMS_DB] Auto-seeded {inserted} observations from {india_obs_path}")
