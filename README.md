@@ -4,8 +4,6 @@
 
 AGNIVISION-GIS is a geospatial platform developed by our team as part of the **Smart India Hackathon (SIH)**. It uses satellite-based thermal observations and supporting geographic information to help monitor, analyse, and assess potential fire and other thermal events.
 
-🌐 **Live Demo:** https://agnivision-deployment.vercel.app/
-
 ---
 
 ## ✨ Key Features
